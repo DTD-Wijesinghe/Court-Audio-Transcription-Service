@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -58,10 +59,21 @@ from .config import (
     FAST_MODEL,
     FIREBASE_PROJECT_ID,
     INPUT_BUCKET,
+    API_CORS_ALLOW_CREDENTIALS,
+    API_CORS_ORIGINS,
+    ALLOWED_HOSTS,
+    MAX_FILENAME_LENGTH,
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
     MAX_CONCURRENT_AUDIO_JOBS,
     MAX_JOBS_PER_COURT,         
     MAX_QUEUED_AUDIO_JOBS,   
     OUTPUT_BUCKET,
+    RATE_LIMIT_ADMIN_REQUESTS,
+    RATE_LIMIT_REQUESTS,
+    RATE_LIMIT_UPLOADS,
+    RATE_LIMIT_WINDOW_SECONDS,
+    REQUIRE_EMAIL_VERIFIED,
     S3_BUCKET,
     S3_NAMESPACE,
     REPETITION_REPAIR_MIN_REMOVED,
@@ -89,11 +101,11 @@ from .temp_storage import (
     has_capacity,
     safe_unlink,
 )
+from .security import InMemoryRateLimiter, request_client_key
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
 UPLOADS_DIR = BASE_DIR / "uploads" / "api"
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 LANGUAGE_NAMES = {"si": "Sinhala", "ta": "Tamil", "en": "English"}
 COLOMBO_TIMEZONE = ZoneInfo("Asia/Colombo")
 VALID_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -152,21 +164,66 @@ app = FastAPI(
     redoc_url="/redoc",
     openapi_url="/openapi.json",
 )
+if ALLOWED_HOSTS and "*" not in ALLOWED_HOSTS:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=API_CORS_ORIGINS,
+    allow_credentials=API_CORS_ALLOW_CREDENTIALS,
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Range", "X-Request-ID"],
 )
+
+_rate_limiter = InMemoryRateLimiter()
 
 
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID", "").strip()[:128] or uuid.uuid4().hex
+    supplied_request_id = request.headers.get("X-Request-ID", "").strip()
+    request_id = supplied_request_id if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supplied_request_id) else uuid.uuid4().hex
     request.state.request_id = request_id
+
+    if request.method not in {"OPTIONS"} and not request.url.path.endswith("/health"):
+        bucket = "general"
+        limit = RATE_LIMIT_REQUESTS
+        if request.url.path.startswith("/api/uploads"):
+            bucket = "uploads"
+            limit = RATE_LIMIT_UPLOADS
+        elif request.url.path.startswith("/api/admin"):
+            bucket = "admin"
+            limit = RATE_LIMIT_ADMIN_REQUESTS
+        allowed, retry_after = _rate_limiter.check(
+            f"{bucket}:{request_client_key(request)}",
+            limit,
+            RATE_LIMIT_WINDOW_SECONDS,
+        )
+        if not allowed:
+            info = error_info("SRV-0003")
+            response = JSONResponse(
+                status_code=429,
+                content=error_payload(info, request_id),
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+            response.headers["X-Request-ID"] = request_id
+            return response
+
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+    response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    response.headers.setdefault("Cache-Control", "no-store")
+    if request.headers.get("X-Forwarded-Proto", request.url.scheme).lower() == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -842,7 +899,27 @@ def _parse_languages(raw: str | None) -> list[str]:
 def _safe_filename(name: str, fallback: str) -> str:
     raw = (name or fallback or "audio").strip().strip('"').replace("\\", "/").split("/")[-1]
     raw = re.sub(r"[^A-Za-z0-9._()\[\] -]+", "_", raw).strip(" .")
-    return raw or "audio"
+    return (raw or fallback or "audio")[:MAX_FILENAME_LENGTH]
+
+
+def _validate_upload_file(file: UploadFile) -> tuple[str, str]:
+    original_name = str(file.filename or "").strip()
+    if not original_name or CONTROL_CHARS.search(original_name):
+        raise HTTPException(status_code=400, detail="Audio filename is invalid.")
+    safe_name = _safe_filename(original_name, "audio")
+    extension = Path(safe_name).suffix.lower()
+    if extension not in SUPPORTED_AUDIO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio type: {extension or 'unknown'}")
+
+    declared_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    allowed_types = {
+        "audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3",
+        "audio/flac", "audio/ogg", "audio/opus", "audio/mp4", "audio/x-m4a",
+        "video/mp4", "application/octet-stream",
+    }
+    if declared_type and declared_type not in allowed_types and not declared_type.startswith("audio/"):
+        raise HTTPException(status_code=400, detail="Uploaded file content type is not supported.")
+    return safe_name, extension
 
 
 def _slugify_court_room(value: str) -> str:
@@ -874,20 +951,26 @@ def _folder_scope(folder: Path) -> tuple[str, str, str]:
     return folder.parent.parent.name, folder.parent.name, folder.name
 
 
-def _decode_token_payload(token: str) -> dict[str, Any]:
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise HTTPException(status_code=401, detail="Invalid authentication token.")
-    payload = parts[1]
-    padding = "=" * (-len(payload) % 4)
+def _verify_firebase_claims(token: str) -> dict[str, Any]:
+    """Verify the complete Firebase token before using any identity claim."""
+    if len(token) > 16_384:
+        raise HTTPException(status_code=401, detail="Authentication token is invalid.")
+    if not FIREBASE_PROJECT_ID:
+        raise HTTPException(status_code=500, detail="Firebase project id is not configured.")
     try:
-        data = base64.urlsafe_b64decode((payload + padding).encode("ascii")).decode("utf-8")
-        parsed = json.loads(data)
+        claims = google_id_token.verify_firebase_token(
+            token,
+            google_requests.Request(),
+            audience=FIREBASE_PROJECT_ID,
+        )
     except Exception as exc:
-        raise HTTPException(status_code=401, detail="Invalid authentication token.") from exc
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=401, detail="Invalid authentication token.")
-    return parsed
+        raise HTTPException(status_code=401, detail="Authentication token could not be verified.") from exc
+
+    if str(claims.get("aud") or "").strip() != FIREBASE_PROJECT_ID:
+        raise HTTPException(status_code=401, detail="Authentication token belongs to a different Firebase project.")
+    if REQUIRE_EMAIL_VERIFIED and claims.get("email_verified") is not True:
+        raise HTTPException(status_code=403, detail="The account email address has not been verified.")
+    return claims
 
 
 def _firestore_value(value: dict[str, Any]) -> Any:
@@ -935,22 +1018,8 @@ def _require_authenticated_user(authorization: str | None = Header(default=None)
     if not token:
         raise HTTPException(status_code=401, detail="Authentication is required.")
 
-    unverified = _decode_token_payload(token)
-    token_project_id = str(unverified.get("aud") or "").strip()
-    expected_project_id = FIREBASE_PROJECT_ID or token_project_id
-    if not expected_project_id:
-        raise HTTPException(status_code=500, detail="Firebase project id is not configured.")
-    if FIREBASE_PROJECT_ID and token_project_id and token_project_id != FIREBASE_PROJECT_ID:
-        raise HTTPException(status_code=401, detail="Authentication token belongs to a different Firebase project.")
-
-    try:
-        claims = google_id_token.verify_firebase_token(
-            token,
-            google_requests.Request(),
-            audience=expected_project_id,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="Authentication token could not be verified.") from exc
+    claims = _verify_firebase_claims(token)
+    expected_project_id = FIREBASE_PROJECT_ID
 
     uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
     if not uid:
@@ -2413,16 +2482,8 @@ def _require_admin_user(authorization: str | None = Header(default=None)) -> Aut
     if not token:
         raise HTTPException(status_code=401, detail="Authentication is required.")
 
-    unverified = _decode_token_payload(token)
-    token_project_id = str(unverified.get("aud") or "").strip()
-    expected_project_id = FIREBASE_PROJECT_ID or token_project_id
-
-    try:
-        claims = google_id_token.verify_firebase_token(
-            token, google_requests.Request(), audience=expected_project_id,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="Authentication token could not be verified.") from exc
+    claims = _verify_firebase_claims(token)
+    expected_project_id = FIREBASE_PROJECT_ID
 
     uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
     if not uid:
@@ -2621,6 +2682,9 @@ def admin_activity_log(
 ) -> dict[str, Any]:
     if not S3_BUCKET:
         return {"rows": [], "courts": []}
+
+    if court and not SAFE_COURT_SEGMENT.fullmatch(court):
+        raise HTTPException(status_code=400, detail="Invalid court filter.")
 
     all_court_slugs = _list_court_slugs()
     court_slugs = [court] if court else all_court_slugs
@@ -2955,21 +3019,23 @@ def transcript_storage_file(
 def stream_transcript_file(
     item_id: str,
     name: str,
-    token: str,
     request: Request,
+    token: str | None = None,
+    authorization: str | None = Header(default=None),
 ) -> Response:
-    # Verify token from query param (needed since browser audio can't send headers)
+    # Authorization headers are preferred. Query-token support remains for the
+    # existing browser audio player, but should be disabled at the gateway when
+    # the consuming client can send headers.
     try:
-        unverified = _decode_token_payload(token)
-        token_project_id = str(unverified.get("aud") or "").strip()
-        expected_project_id = FIREBASE_PROJECT_ID or token_project_id
-        claims = google_id_token.verify_firebase_token(
-            token, google_requests.Request(), audience=expected_project_id
-        )
+        supplied_token = authorization.split(" ", 1)[1].strip() if authorization and authorization.startswith("Bearer ") else (token or "").strip()
+        if not supplied_token:
+            raise HTTPException(status_code=401, detail="Authentication is required.")
+        claims = _verify_firebase_claims(supplied_token)
+        expected_project_id = FIREBASE_PROJECT_ID
         uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail="Invalid token.")
-        profile = _fetch_firestore_user(expected_project_id, uid, token)
+        profile = _fetch_firestore_user(expected_project_id, uid, supplied_token)
         court_slug = _slugify_court_room(str(profile.get("court") or "").strip())
     except HTTPException:
         raise
@@ -3101,31 +3167,10 @@ def s3_presign(item_id: str, name: str, current_user: AuthenticatedUser = Depend
     encoded_item = urllib.parse.quote(item_id, safe="")
     encoded_name = urllib.parse.quote(name, safe="")
     return {"url": f"/api/transcripts/{encoded_item}/file?name={encoded_name}"}
-    metadata = _load_metadata(folder)
-
-    # Check metadata s3Files first
-    for f in metadata.get("s3Files", []):
-        if f.get("name") == name and f.get("s3Key"):
-            s3_key = _ensure_storage_key_in_court(str(f.get("s3Key")), current_user.court_slug)
-            url = presign_s3_url(S3_BUCKET, s3_key, region=AWS_REGION)
-            if url:
-                return {"url": url}
-
-    # Fallback — build S3 key directly from folder path
-    if S3_BUCKET and name:
-        try:
-            direct_key = f"{_storage_prefix_for_folder(folder)}/{name}"
-            direct_key = _ensure_storage_key_in_court(direct_key, current_user.court_slug)
-            url = presign_s3_url(S3_BUCKET, direct_key, region=AWS_REGION)
-            if url:
-                return {"url": url}
-        except Exception:
-            pass
-
-    raise HTTPException(status_code=404, detail="S3 file not found")
 
 @app.post("/api/uploads")
 async def upload_audio(
+    request: Request,
     files: list[UploadFile] = File(...),
     case_number: str = Form(""),
     hearing_date: str = Form(""),
@@ -3137,6 +3182,15 @@ async def upload_audio(
 
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=413, detail=f"A maximum of {MAX_UPLOAD_FILES} audio files can be uploaded at once.")
+
+    content_length = request.headers.get("Content-Length")
+    try:
+        if content_length and int(content_length) > MAX_UPLOAD_BYTES + 1_048_576:
+            raise HTTPException(status_code=413, detail="Total files too large.")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
 
     expected_bytes = sum(int(getattr(file, "size", 0) or 0) for file in files)
     capacity_ok, _ = has_capacity(expected_bytes)
@@ -3157,10 +3211,7 @@ async def upload_audio(
         next_capacity_check = 64 * 1024 * 1024
 
         for i, file in enumerate(files):
-            original = _safe_filename(file.filename or "audio", "audio")
-            original_ext = Path(original).suffix.lower()
-            if original_ext not in SUPPORTED_AUDIO_EXTENSIONS:
-                raise HTTPException(status_code=400, detail=f"Unsupported audio type: {original_ext}")
+            original, original_ext = _validate_upload_file(file)
 
             ts = _now_colombo().strftime('%H-%M-%S')
             suffix = f"_{i + 1}" if len(files) > 1 else ""

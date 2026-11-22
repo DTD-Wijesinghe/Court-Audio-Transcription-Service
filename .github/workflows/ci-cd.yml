@@ -189,7 +189,7 @@ jobs:
           candidate_port=18000
           $SUDO docker rm -f "$candidate_name" 2>/dev/null || true
           $SUDO docker build --pull -t "$image_tag" "$release_dir/backend"
-          $SUDO docker run -d --name "$candidate_name" --env-file "$EC2_APP_DIR/backend/.env" -p "127.0.0.1:${candidate_port}:8000" \
+          $SUDO docker run -d --name "$candidate_name" --security-opt no-new-privileges:true --cap-drop=ALL --env-file "$EC2_APP_DIR/backend/.env" -p "127.0.0.1:${candidate_port}:8000" \
             -v "$EC2_APP_DIR/backend/transcripts:/app/transcripts" \
             -v "$EC2_APP_DIR/backend/uploads:/app/uploads" \
             -v "$EC2_APP_DIR/backend/.runtime-temp:/var/tmp/court-transcription" \
@@ -209,7 +209,7 @@ jobs:
           trap cleanup_release EXIT
 
           if $SUDO docker ps -a --format '{{.Names}}' | grep -Fxq "$BACKEND_CONTAINER_NAME"; then $SUDO docker rm -f "$BACKEND_CONTAINER_NAME"; fi
-          $SUDO docker run -d --name "$BACKEND_CONTAINER_NAME" --restart unless-stopped --env-file "$EC2_APP_DIR/backend/.env" -p 127.0.0.1:8000:8000 \
+          $SUDO docker run -d --name "$BACKEND_CONTAINER_NAME" --restart unless-stopped --security-opt no-new-privileges:true --cap-drop=ALL --env-file "$EC2_APP_DIR/backend/.env" -p 127.0.0.1:8000:8000 \
             -v "$EC2_APP_DIR/backend/transcripts:/app/transcripts" \
             -v "$EC2_APP_DIR/backend/uploads:/app/uploads" \
             -v "$EC2_APP_DIR/backend/.runtime-temp:/var/tmp/court-transcription" \

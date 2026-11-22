@@ -45,6 +45,7 @@ class S3UtilsTests(unittest.TestCase):
             Key="transcripts/case/transcript.txt",
             Body=b"court text",
             ContentType="text/plain",
+            ServerSideEncryption="AES256",
         )
         self.assertEqual(uri, "s3://court-bucket/transcripts/case/transcript.txt")
 

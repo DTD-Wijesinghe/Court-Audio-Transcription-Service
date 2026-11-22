@@ -13,6 +13,10 @@ load_dotenv(dotenv_path=ENV_PATH)
 FLASH_MODEL = "gemini-3.6-flash"
 
 
+def _csv_env(name: str, default: str) -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
 PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT")
 GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip().strip('"')
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
@@ -57,6 +61,27 @@ ENABLE_REPETITION_REPAIR = os.getenv("ENABLE_REPETITION_REPAIR", "true").strip()
 REPETITION_REPAIR_MIN_REMOVED = int(os.getenv("REPETITION_REPAIR_MIN_REMOVED", "3"))
 TIMEOUT = int(os.getenv("TRANSCRIPTION_TIMEOUT", 7200))
 CREATE_MPEG = os.getenv("CREATE_MPEG", "false").strip().lower() in ("1", "true", "yes", "y")
+
+# API security and request policy.
+API_CORS_ORIGINS = _csv_env(
+    "API_CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173",
+)
+API_CORS_ALLOW_CREDENTIALS = os.getenv("API_CORS_ALLOW_CREDENTIALS", "false").strip().lower() in (
+    "1", "true", "yes", "y"
+)
+ALLOWED_HOSTS = _csv_env("ALLOWED_HOSTS", "localhost,127.0.0.1")
+REQUIRE_EMAIL_VERIFIED = os.getenv("REQUIRE_EMAIL_VERIFIED", "true").strip().lower() in (
+    "1", "true", "yes", "y"
+)
+RATE_LIMIT_WINDOW_SECONDS = max(1, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")))
+RATE_LIMIT_REQUESTS = max(1, int(os.getenv("RATE_LIMIT_REQUESTS", "120")))
+RATE_LIMIT_UPLOADS = max(1, int(os.getenv("RATE_LIMIT_UPLOADS", "10")))
+RATE_LIMIT_ADMIN_REQUESTS = max(1, int(os.getenv("RATE_LIMIT_ADMIN_REQUESTS", "60")))
+MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024))))
+MAX_UPLOAD_FILES = max(1, int(os.getenv("MAX_UPLOAD_FILES", "16")))
+MAX_FILENAME_LENGTH = max(32, int(os.getenv("MAX_FILENAME_LENGTH", "180")))
+S3_SERVER_SIDE_ENCRYPTION = os.getenv("S3_SERVER_SIDE_ENCRYPTION", "AES256").strip() or "AES256"
 
 # Local temporary-storage safety. Permanent transcripts/audio remain in S3/GCS.
 _default_temp_root = "/var/tmp/court-transcription" if os.name != "nt" else str(Path(tempfile.gettempdir()) / "court-transcription")

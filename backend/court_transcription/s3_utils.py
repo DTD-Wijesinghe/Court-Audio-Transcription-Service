@@ -7,6 +7,8 @@ from typing import Iterator, Optional
 import boto3
 from botocore.exceptions import ClientError
 
+from .config import S3_SERVER_SIDE_ENCRYPTION
+
 
 def _require_bucket(bucket: str) -> str:
     bucket_name = (bucket or "").strip()
@@ -44,7 +46,7 @@ def upload_file_to_s3(bucket: str, key: str, local_path: str, region: str | None
         local_path,
         bucket_name,
         object_key,
-        ExtraArgs={"ContentType": content_type},
+        ExtraArgs={"ContentType": content_type, "ServerSideEncryption": S3_SERVER_SIDE_ENCRYPTION},
     )
     return _storage_uri(bucket_name, object_key)
 
@@ -79,6 +81,7 @@ def upload_bytes(
         Key=object_key,
         Body=data,
         ContentType=content_type,
+        ServerSideEncryption=S3_SERVER_SIDE_ENCRYPTION,
     )
     return _storage_uri(bucket_name, object_key)
 
