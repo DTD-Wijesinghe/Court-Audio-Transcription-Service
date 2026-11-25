@@ -395,65 +395,139 @@ def download_and_parse_results(output_gcs_prefix: str) -> dict:
 
     results = {}
 
+    def safe_token_count(value):
+        if isinstance(value, bool):
+            return 0
+
+        if isinstance(value, (int, float)) and value >= 0:
+            return value
+
+        return 0
+
+    def get_token_count(details, modality):
+        if not isinstance(details, list):
+            return 0
+
+        return sum(
+            safe_token_count(item.get("tokenCount", 0))
+            for item in details
+            if isinstance(item, dict)
+            and item.get("modality") == modality
+        )
+
     for blob in blobs:
         if not blob.name.endswith(".jsonl"):
             continue
 
-        print(f"  📥 Reading results: gs://{bucket_name}/{blob.name}")
+        print(f"  Reading results: gs://{bucket_name}/{blob.name}")
+
         content = blob.download_as_text(encoding="utf-8")
 
-        for line in content.strip().split("\n"):
+        for line in content.splitlines():
             if not line.strip():
                 continue
+
             try:
                 data = json.loads(line)
-                request_id = data.get("id", "")
-                status = data.get("status", "")
 
-                if status and status != "OK" and not data.get("response"):
-                    print(f"    ⚠️  Request {request_id} failed: {status}")
+                if not isinstance(data, dict):
                     continue
 
-                response = data.get("response", {})
+                request_id = data.get("id")
+                status = data.get("status", "")
+
+                if not isinstance(request_id, str) or not request_id.strip():
+                    print("  Skipping result with missing or invalid request ID")
+                    continue
+
+                request_id = request_id.strip()
+                response = data.get("response")
+
+                if status and status != "OK" and not response:
+                    print(f"  Request {request_id} failed: {status}")
+                    continue
+
+                if not isinstance(response, dict):
+                    continue
+
                 candidates = response.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    if parts:
-                        text = parts[0].get("text", "")
-                        results[request_id] = text
 
-                usage = response.get("usageMetadata", {})
-                if usage:
-                    prompt_details = usage.get("promptTokensDetails", []) or []
-                    candidate_details = usage.get("candidatesTokensDetails", []) or []
+                if not isinstance(candidates, list) or not candidates:
+                    continue
 
-                    audio_input = sum(d.get("tokenCount", 0) for d in prompt_details if d.get("modality") == "AUDIO")
-                    text_input = sum(d.get("tokenCount", 0) for d in prompt_details if d.get("modality") == "TEXT")
-                    text_output = sum(d.get("tokenCount", 0) for d in candidate_details if d.get("modality") == "TEXT")
+                candidate = candidates[0]
 
-                    # Thinking tokens and Cached prompt tokens
-                    thinking_tokens = (
-                        sum(d.get("tokenCount", 0) for d in candidate_details if d.get("modality") == "THINKING")
-                        or usage.get("thoughtsTokenCount", 0)
+                if not isinstance(candidate, dict):
+                    continue
+
+                candidate_content = candidate.get("content")
+
+                if not isinstance(candidate_content, dict):
+                    continue
+
+                parts = candidate_content.get("parts", [])
+
+                if not isinstance(parts, list):
+                    continue
+
+                text_parts = [
+                    part["text"]
+                    for part in parts
+                    if isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                    and part["text"].strip()
+                ]
+
+                if not text_parts:
+                    continue
+
+                transcript_text = "\n".join(text_parts).strip()
+
+                if not transcript_text:
+                    continue
+
+                results[request_id] = transcript_text
+
+                usage = response.get("usageMetadata")
+
+                if not isinstance(usage, dict):
+                    continue
+
+                prompt_details = usage.get("promptTokensDetails", [])
+                candidate_details = usage.get("candidatesTokensDetails", [])
+
+                thinking_tokens = (
+                    get_token_count(candidate_details, "THINKING")
+                    or safe_token_count(
+                        usage.get("thoughtsTokenCount", 0)
                     )
-                    cached_tokens = usage.get("cachedContentTokenCount", 0)
+                )
 
-                    results[f"{request_id}__usage"] = {
-                        "audioInput": audio_input,
-                        "textInput": text_input,
-                        "textOutput": text_output,
-                        "thinkingTokens": thinking_tokens,
-                        "cachedTokens": cached_tokens,
-                        "total": usage.get("totalTokenCount", 0),
-                    }
+                results[f"{request_id}__usage"] = {
+                    "audioInput": get_token_count(
+                        prompt_details, "AUDIO"
+                    ),
+                    "textInput": get_token_count(
+                        prompt_details, "TEXT"
+                    ),
+                    "textOutput": get_token_count(
+                        candidate_details, "TEXT"
+                    ),
+                    "thinkingTokens": thinking_tokens,
+                    "cachedTokens": safe_token_count(
+                        usage.get("cachedContentTokenCount", 0)
+                    ),
+                    "total": safe_token_count(
+                        usage.get("totalTokenCount", 0)
+                    ),
+                }
 
             except json.JSONDecodeError as e:
-                print(f"    ⚠️  Could not parse result line: {e}")
+                print(f"  Could not parse result line: {e}")
 
-    print(f"\n  ✅ Parsed {len(results)} result(s) from GCS")
+    print(f"\n  Parsed {len(results)} result(s) from GCS")
+
     return results
-
-
 def upload_audio_file(
     local_path: str,
     bucket_name: str,
