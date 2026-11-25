@@ -1,3 +1,4 @@
+
 import unittest
 
 from court_transcription.chunking import (
@@ -8,6 +9,7 @@ from court_transcription.chunking import (
     is_skipped_audio_uri,
     merge_chunk_transcripts,
     normalize_chunk_time_range,
+    _reconcile_speaker_labels,
 )
 
 
@@ -44,19 +46,33 @@ class ChunkTranscriptMergeTests(unittest.TestCase):
         ]
         audio_uris.append(self._chunk_uri(11, 11, 6000, 12157))
 
-        parent_uris, results = merge_chunk_transcripts(audio_uris, self._transcripts_for(audio_uris))
+        parent_uris, results = merge_chunk_transcripts(
+            audio_uris, self._transcripts_for(audio_uris)
+        )
 
-        self.assertEqual(parent_uris, ["gs://inputvoice/uploads/manual/court_audio.flac"])
+        self.assertEqual(
+            parent_uris,
+            ["gs://inputvoice/uploads/manual/court_audio.flac"],
+        )
         merged = results["0|court_audio|transcript"]
-        self.assertIn("alpha bravo", merged)        
+        self.assertIn("alpha bravo", merged)
         self.assertIn("september october", merged)
 
     def test_final_chunk_range_uses_inferred_total_duration(self):
-        self.assertEqual(normalize_chunk_time_range(6, 6, 3000, 6232), (3000, 3232))
-        self.assertEqual(normalize_chunk_time_range(5, 5, 2400, 5261), (2400, 2861))
+        self.assertEqual(
+            normalize_chunk_time_range(6, 6, 3000, 6232),
+            (3000, 3232),
+        )
+        self.assertEqual(
+            normalize_chunk_time_range(5, 5, 2400, 5261),
+            (2400, 2861),
+        )
 
     def test_non_final_chunk_range_is_clamped_to_ten_minutes(self):
-        self.assertEqual(normalize_chunk_time_range(5, 8, 2400, 5261), (2400, 3000))
+        self.assertEqual(
+            normalize_chunk_time_range(5, 8, 2400, 5261),
+            (2400, 3000),
+        )
 
     def test_chunk_uri_parser_accepts_large_chunk_counts_and_long_seconds(self):
         item = inspect_audio_uri(
@@ -77,16 +93,21 @@ class ChunkTranscriptMergeTests(unittest.TestCase):
             self._chunk_uri(3, 3, 1200, 1800),
         ]
         transcripts = self._transcripts_for(audio_uris)
-        transcripts["1|chunk_002_of_003_000600-001200|transcript"] = SKIPPED_CHUNK_TRANSCRIPT
+        transcripts["1|chunk_002_of_003_000600-001200|transcript"] = (
+            SKIPPED_CHUNK_TRANSCRIPT
+        )
 
         parent_uris, results = merge_chunk_transcripts(audio_uris, transcripts)
 
         self.assertTrue(is_skipped_audio_uri(audio_uris[1]))
-        self.assertEqual(parent_uris, ["gs://inputvoice/uploads/manual/court_audio.flac"])
+        self.assertEqual(
+            parent_uris,
+            ["gs://inputvoice/uploads/manual/court_audio.flac"],
+        )
         merged = results["0|court_audio|transcript"]
-        self.assertIn(SKIPPED_CHUNK_TRANSCRIPT, merged)  
-        self.assertIn("alpha bravo", merged)              
-        self.assertIn("oscar papa", merged) 
+        self.assertIn(SKIPPED_CHUNK_TRANSCRIPT, merged)
+        self.assertIn("alpha bravo", merged)
+        self.assertIn("oscar papa", merged)
 
     def test_merge_accepts_chunk_transcript_with_different_index(self):
         audio_uris = [self._chunk_uri(1, 1, 0, 120)]
@@ -96,8 +117,53 @@ class ChunkTranscriptMergeTests(unittest.TestCase):
 
         parent_uris, results = merge_chunk_transcripts(audio_uris, transcripts)
 
-        self.assertEqual(parent_uris, ["gs://inputvoice/uploads/manual/court_audio.flac"])
-        self.assertIn("recovered chunk text", results["0|court_audio|transcript"])
+        self.assertEqual(
+            parent_uris,
+            ["gs://inputvoice/uploads/manual/court_audio.flac"],
+        )
+        self.assertIn(
+            "recovered chunk text",
+            results["0|court_audio|transcript"],
+        )
+
+    # Speaker-label reconciliation tests
+
+    def test_reconcile_corrects_inconsistent_speaker_label(self):
+        head = "[Judge]: On what grounds do you object?"
+        tail = (
+            "[Speaker 2]: On what grounds do you object?\n"
+            "[Speaker 2]: Objection, Your Honour."
+        )
+
+        result = _reconcile_speaker_labels(head, tail, 1)
+
+        self.assertIn("[Judge]: On what grounds do you object?", result)
+        self.assertIn("[Judge]: Objection, Your Honour.", result)
+        self.assertNotIn("[Speaker 2]", result)
+
+    def test_reconcile_preserves_consistent_speaker_labels(self):
+        head = "[Judge]: Please proceed with your argument."
+        tail = "[Judge]: Please proceed with your argument."
+
+        result = _reconcile_speaker_labels(head, tail, 1)
+
+        self.assertEqual(result, tail)
+
+    def test_reconcile_does_not_change_labels_without_overlap(self):
+        head = "[Judge]: Please proceed."
+        tail = "[Speaker 2]: I would like to respond."
+
+        result = _reconcile_speaker_labels(head, tail, 0)
+
+        self.assertEqual(result, tail)
+
+    def test_reconcile_does_not_map_unrelated_speech(self):
+        head = "[Judge]: Please proceed with your argument."
+        tail = "[Speaker 2]: The witness arrived yesterday."
+
+        result = _reconcile_speaker_labels(head, tail, 1)
+
+        self.assertEqual(result, tail)
 
 
 if __name__ == "__main__":
