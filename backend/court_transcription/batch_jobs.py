@@ -10,6 +10,8 @@ from .config import (
     AUDIT_TOP_P, 
     BATCH_FALLBACK_MODEL,
     BATCH_MODEL_CANDIDATES,
+    BATCH_JOB_TIMEOUT_SECONDS,
+    BATCH_POLL_INTERVAL_SECONDS,
     GEMINI_MODEL,
     LOCATION,
     PROJECT_ID,
@@ -396,18 +398,46 @@ def submit_batch_job(input_gcs_uri: str, output_gcs_prefix: str, model_override:
 
 
 
-def wait_for_batch_job(job, client) -> bool:
+
+def wait_for_batch_job(job, client) -> tuple[bool, object]:
     print("\n  ⏳ Waiting for Google to process all files...")
-    print("     (Checking every 30 seconds — this may take a while for long audio)\n")
+    print(
+        f"     (Checking every {BATCH_POLL_INTERVAL_SECONDS} seconds "
+        f"— maximum wait: {BATCH_JOB_TIMEOUT_SECONDS} seconds)\n"
+    )
 
-    start_time = time.time()
+    start_time = time.monotonic()
 
-    while job.state not in (JobState.JOB_STATE_SUCCEEDED, JobState.JOB_STATE_FAILED, JobState.JOB_STATE_CANCELLED):
-        elapsed = int(time.time() - start_time)
-        minutes = elapsed // 60
-        seconds = elapsed % 60
-        print(f"     [{minutes:02d}:{seconds:02d}] Status: {job.state.name} — still processing...")
-        time.sleep(30)
+    terminal_states = (
+        JobState.JOB_STATE_SUCCEEDED,
+        JobState.JOB_STATE_FAILED,
+        JobState.JOB_STATE_CANCELLED,
+    )
+
+    while job.state not in terminal_states:
+        elapsed = time.monotonic() - start_time
+
+        if elapsed >= BATCH_JOB_TIMEOUT_SECONDS:
+            print(
+                f"\n  ❌ Batch job timed out after "
+                f"{int(elapsed)} seconds."
+            )
+            print(f"  💡 Job name: {job.name}")
+            return False, job
+
+        minutes = int(elapsed) // 60
+        seconds = int(elapsed) % 60
+
+        print(
+            f"     [{minutes:02d}:{seconds:02d}] "
+            f"Status: {job.state.name} — still processing..."
+        )
+
+        remaining = BATCH_JOB_TIMEOUT_SECONDS - elapsed
+        time.sleep(min(BATCH_POLL_INTERVAL_SECONDS, remaining))
+
+        if time.monotonic() - start_time >= BATCH_JOB_TIMEOUT_SECONDS:
+            continue
 
         for attempt in range(5):
             try:
@@ -416,24 +446,47 @@ def wait_for_batch_job(job, client) -> bool:
             except Exception as e:
                 if attempt < 4:
                     wait = (attempt + 1) * 10
-                    print(f"     ⚠️  Network error polling status (attempt {attempt+1}/5) — retrying in {wait}s...")
+                    remaining = BATCH_JOB_TIMEOUT_SECONDS - (
+                        time.monotonic() - start_time
+                    )
+
+                    if remaining <= 0:
+                        break
+
+                    wait = min(wait, remaining)
+                    print(
+                        f"     ⚠️ Network error polling status "
+                        f"(attempt {attempt + 1}/5) — "
+                        f"retrying in {wait:.0f}s..."
+                    )
                     time.sleep(wait)
                 else:
-                    print(f"     ❌ Failed to get job status after 5 attempts: {e}")
+                    print(
+                        f"     ❌ Failed to get job status "
+                        f"after 5 attempts: {e}"
+                    )
                     print(f"     💡 Job name: {job.name}")
                     raise
 
-    elapsed = int(time.time() - start_time)
+                if time.monotonic() - start_time >= BATCH_JOB_TIMEOUT_SECONDS:
+                    break
+
+    elapsed = int(time.monotonic() - start_time)
     minutes = elapsed // 60
     seconds = elapsed % 60
 
-    if job.state.name == "JOB_STATE_SUCCEEDED":
+    if job.state == JobState.JOB_STATE_SUCCEEDED:
         print(f"\n  ✅ All done! Completed in {minutes}m {seconds}s")
         return True, job
 
-    print(f"\n  ❌ Job failed after {minutes}m {seconds}s")
+    if job.state == JobState.JOB_STATE_CANCELLED:
+        print(f"\n  ❌ Job was cancelled after {minutes}m {seconds}s")
+    else:
+        print(f"\n  ❌ Job failed after {minutes}m {seconds}s")
+
     print(f"  Error: {job.error}")
     return False, job
+
 
 def build_proceeding_chunks_jsonl(
     transcript_chunks: list[str],

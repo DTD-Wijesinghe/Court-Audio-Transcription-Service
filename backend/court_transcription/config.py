@@ -60,6 +60,8 @@ ENABLE_TRANSCRIPT_COVERAGE_AUDIT = os.getenv("ENABLE_TRANSCRIPT_COVERAGE_AUDIT",
 ENABLE_REPETITION_REPAIR = os.getenv("ENABLE_REPETITION_REPAIR", "true").strip().lower() in ("1", "true", "yes", "y")
 REPETITION_REPAIR_MIN_REMOVED = int(os.getenv("REPETITION_REPAIR_MIN_REMOVED", "3"))
 TIMEOUT = int(os.getenv("TRANSCRIPTION_TIMEOUT", 7200))
+BATCH_JOB_TIMEOUT_SECONDS = max(1, int(os.getenv("BATCH_JOB_TIMEOUT_SECONDS", "7200")))
+BATCH_POLL_INTERVAL_SECONDS = max(1, int(os.getenv("BATCH_POLL_INTERVAL_SECONDS", "30")))
 CREATE_MPEG = os.getenv("CREATE_MPEG", "false").strip().lower() in ("1", "true", "yes", "y")
 
 # API security and request policy.
