@@ -43,6 +43,7 @@ CATALOG: dict[str, SystemErrorInfo] = {
     "AWS-0005": SystemErrorInfo("AWS-0005", "AWS storage has insufficient capacity for this operation.", "aws_storage", 507),
     "GCP-0001": SystemErrorInfo("GCP-0001", "Google Cloud authentication failed. Contact the system administrator.", "gcp_authentication", 503),
     "GCP-0002": SystemErrorInfo("GCP-0002", "Google Cloud storage or transcription service is unavailable.", "gcp_service", 503, True),
+    "GCP-0003": SystemErrorInfo("GCP-0003", "Google Cloud billing is inactive or has an outstanding balance. Contact the system administrator to restore Vertex AI billing.", "gcp_billing", 503),
     "SRV-0001": SystemErrorInfo("SRV-0001", "Server storage is full. Contact the system administrator.", "server_storage", 507),
     "SRV-0002": SystemErrorInfo("SRV-0002", "The server cannot access the required file or directory.", "server_filesystem", 500),
     "SRV-0003": SystemErrorInfo("SRV-0003", "The server is processing the maximum number of audio jobs. Please try again shortly.", "server_capacity", 429, True),
@@ -80,6 +81,8 @@ def classify_exception(exc: BaseException) -> SystemErrorInfo:
 
     name = f"{exc.__class__.__module__}.{exc.__class__.__name__}".lower()
     text = str(exc).lower()
+    if "billing" in text and ("outstanding" in text or "account" in text or "permission_denied" in text):
+        return error_info("GCP-0003")
     if "google.auth" in name or "defaultcredentialserror" in name or "invalid_grant" in text:
         return error_info("GCP-0001")
     if "google" in name and any(term in text for term in ("unavailable", "deadline", "connection", "timeout")):

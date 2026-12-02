@@ -30,6 +30,15 @@ class SystemErrorTests(unittest.TestCase):
         self.assertEqual(payload["error"]["requestId"], "request-123")
         self.assertNotIn("password", str(payload).lower())
 
+    def test_google_billing_error_is_actionable(self):
+        error = classify_exception(RuntimeError(
+            "403 PERMISSION_DENIED: There are issues with your billing account, "
+            "please resolve / pay your outstanding balance"
+        ))
+        self.assertEqual(error.code, "GCP-0003")
+        self.assertEqual(error.category, "gcp_billing")
+        self.assertIn("billing", error.message.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
