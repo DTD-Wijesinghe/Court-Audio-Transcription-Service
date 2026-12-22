@@ -11,6 +11,9 @@ API_CORS_ALLOW_CREDENTIALS=false
 ALLOWED_HOSTS=api.example.com
 REQUIRE_EMAIL_VERIFIED=true
 MAX_ADMIN_AUTH_AGE_SECONDS=900
+SERVICE_AUTH_ENABLED=true
+SERVICE_AUTH_KEYS_JSON={"client-a-2026-01":"use-a-secret-manager-value"}
+SERVICE_AUTH_AUDIENCE=intelliscribe-api
 RATE_LIMIT_WINDOW_SECONDS=60
 RATE_LIMIT_REQUESTS=120
 RATE_LIMIT_UPLOADS=10
@@ -32,6 +35,12 @@ S3_SERVER_SIDE_ENCRYPTION=AES256
 - Admin endpoints also require a recent interactive Firebase authentication event
   (`auth_time`). The default maximum age is 15 minutes and can be changed with
   `MAX_ADMIN_AUTH_AGE_SECONDS`.
+- External client systems can use short-lived `ist1` service tokens with
+  explicit scopes and a court id. The service-token keyring is configured by
+  `SERVICE_AUTH_KEYS_JSON` and must be stored outside Git in staging/production.
+- Service scopes are checked per endpoint: read transcripts, write
+  transcriptions, read jobs, review outputs, approve outputs, generate outputs,
+  and download outputs.
 - Firestore access is defined in the repository root `firestore.rules`: users
   can read their own profile, administrators can manage the directory, and
   only administrators can write user/court records. Unknown collections are

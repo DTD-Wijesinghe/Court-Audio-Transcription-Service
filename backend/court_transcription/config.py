@@ -74,6 +74,14 @@ ALLOWED_HOSTS = _csv_env("ALLOWED_HOSTS", "localhost,127.0.0.1")
 REQUIRE_EMAIL_VERIFIED = os.getenv("REQUIRE_EMAIL_VERIFIED", "true").strip().lower() in (
     "1", "true", "yes", "y"
 )
+# External client authentication. Keep the JSON keyring in a secret manager in
+# staging/production; the example value belongs only in local test settings.
+SERVICE_AUTH_ENABLED = os.getenv("SERVICE_AUTH_ENABLED", "false").strip().lower() in (
+    "1", "true", "yes", "y"
+)
+SERVICE_AUTH_KEYS_JSON = os.getenv("SERVICE_AUTH_KEYS_JSON", "{}").strip()
+SERVICE_AUTH_AUDIENCE = os.getenv("SERVICE_AUTH_AUDIENCE", "intelliscribe-api").strip()
+SERVICE_AUTH_CLOCK_SKEW_SECONDS = max(0, int(os.getenv("SERVICE_AUTH_CLOCK_SKEW_SECONDS", "60")))
 # Administrative endpoints require a recently authenticated Firebase session.
 # This limits the impact of a stolen long-lived browser token while keeping
 # ordinary upload/transcription sessions usable.
