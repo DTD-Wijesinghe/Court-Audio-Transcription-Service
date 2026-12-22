@@ -151,7 +151,6 @@ def _build_resource_limiter(memory_mb: int, cpu_seconds: int):
     """Apply OS-level resource limits to FFmpeg/ffprobe child processes (Linux/POSIX)."""
 
     def _limit() -> None:
-        def _limit() -> None:
         if os.name != "posix" or resource is None:
             return
         mem_bytes = memory_mb * 1024 * 1024
