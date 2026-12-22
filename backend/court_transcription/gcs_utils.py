@@ -24,6 +24,13 @@ from .config import (
     SKIP_SILENT_CHUNKS,
 )
 from .chunking import SKIPPED_AUDIO_SCHEME
+from .media_security import (
+    DEFAULT_FFMPEG_CPU_LIMIT_SEC,
+    DEFAULT_FFMPEG_MEMORY_LIMIT_MB,
+    DEFAULT_FFMPEG_TIMEOUT_SEC,
+    run_restricted_media_command,
+    validate_quarantined_audio,
+)
 
 SUPPORTED_AUDIO_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".mp4", ".m4a", ".opus")
 LIST_AUDIO_EXTENSIONS = SUPPORTED_AUDIO_EXTENSIONS
@@ -82,9 +89,12 @@ def _audio_settings() -> tuple[int, int, int]:
 
 
 def _run_ffmpeg(cmd: list[str], action: str) -> None:
-    import subprocess
-
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = run_restricted_media_command(
+        cmd,
+        timeout_seconds=DEFAULT_FFMPEG_TIMEOUT_SEC,
+        memory_limit_mb=DEFAULT_FFMPEG_MEMORY_LIMIT_MB,
+        cpu_limit_seconds=DEFAULT_FFMPEG_CPU_LIMIT_SEC,
+    )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"ffmpeg {action} failed: {err}")
@@ -92,10 +102,13 @@ def _run_ffmpeg(cmd: list[str], action: str) -> None:
 
 def _probe_audio_duration_seconds(input_path: str) -> float | None:
     """Read audio duration from ffmpeg metadata output."""
-    import subprocess
-
     ffmpeg = _get_ffmpeg_exe()
-    proc = subprocess.run([ffmpeg, "-i", input_path], capture_output=True, text=True)
+    proc = run_restricted_media_command(
+        [ffmpeg, "-i", input_path],
+        timeout_seconds=30,
+        memory_limit_mb=512,
+        cpu_limit_seconds=25,
+    )
     text = f"{proc.stderr}\n{proc.stdout}"
     match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if not match:
@@ -109,15 +122,13 @@ def _probe_audio_duration_seconds(input_path: str) -> float | None:
 
 def _speech_seconds_in_audio(input_path: str, duration_seconds: float) -> float | None:
     """Estimate non-silent seconds using ffmpeg silencedetect output."""
-    import subprocess
-
     if duration_seconds <= 0:
         return None
 
     ffmpeg = _get_ffmpeg_exe()
     noise_db = int(SILENCE_DETECTION_NOISE_DB)
     min_duration = max(0.1, float(SILENCE_DETECTION_MIN_DURATION))
-    proc = subprocess.run(
+    proc = run_restricted_media_command(
         [
             ffmpeg,
             "-hide_banner",
@@ -130,8 +141,9 @@ def _speech_seconds_in_audio(input_path: str, duration_seconds: float) -> float 
             "null",
             "-",
         ],
-        capture_output=True,
-        text=True,
+        timeout_seconds=DEFAULT_FFMPEG_TIMEOUT_SEC,
+        memory_limit_mb=DEFAULT_FFMPEG_MEMORY_LIMIT_MB,
+        cpu_limit_seconds=DEFAULT_FFMPEG_CPU_LIMIT_SEC,
     )
     text = f"{proc.stderr}\n{proc.stdout}"
     silence_total = 0.0
@@ -262,60 +274,60 @@ def _split_flac(input_path: str, output_dir: str, chunk_seconds: int | None = No
     expected_chunks = max(1, math.ceil(max(0.0, total_duration - 0.25) / chunk_seconds))
     print(f"  Enhanced duration: {total_duration / 60:.2f} minutes; expected chunks: {expected_chunks}")
 
-    OVERLAP_SECONDS = 30 
+    OVERLAP_SECONDS = 30
     chunks: list[LocalAudioChunk] = []
     for zero_index in range(expected_chunks):
-            overlap = OVERLAP_SECONDS if zero_index > 0 else 0
-            content_start = zero_index * chunk_seconds
-            actual_start = max(0.0, content_start - overlap)
-            end_offset = min((zero_index + 1) * chunk_seconds, total_duration)
-            content_duration = end_offset - content_start
-            segment_duration = end_offset - actual_start   # longer by overlap
+        overlap = OVERLAP_SECONDS if zero_index > 0 else 0
+        content_start = zero_index * chunk_seconds
+        actual_start = max(0.0, content_start - overlap)
+        end_offset = min((zero_index + 1) * chunk_seconds, total_duration)
+        content_duration = end_offset - content_start
+        segment_duration = end_offset - actual_start  # longer by overlap
 
-            if content_duration <= 0:
-                continue
-            if chunks and content_duration < MIN_TRAILING_CHUNK_SECONDS:
-                continue
+        if content_duration <= 0:
+            continue
+        if chunks and content_duration < MIN_TRAILING_CHUNK_SECONDS:
+            continue
 
-            output_path = out_dir / f"chunk_{zero_index + 1:03d}.flac"
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-ss",
-                f"{actual_start:.3f}",      # starts earlier by overlap seconds
-                "-t",
-                f"{segment_duration:.3f}",  # duration includes the overlap
-                "-i",
-                input_path,
-                "-vn",
-                "-map_metadata",
-                "-1",
-                "-ac",
-                str(ch),
-                "-ar",
-                str(sr),
-                "-c:a",
-                "flac",
-                "-compression_level",
-                str(lvl),
-                str(output_path),
-            ]
-            _run_ffmpeg(cmd, "split")
+        output_path = out_dir / f"chunk_{zero_index + 1:03d}.flac"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{actual_start:.3f}",      # starts earlier by overlap seconds
+            "-t",
+            f"{segment_duration:.3f}",  # duration includes the overlap
+            "-i",
+            input_path,
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-ac",
+            str(ch),
+            "-ar",
+            str(sr),
+            "-c:a",
+            "flac",
+            "-compression_level",
+            str(lvl),
+            str(output_path),
+        ]
+        _run_ffmpeg(cmd, "split")
 
-            # Store content boundaries (not actual_start) so filename timestamps
-            # reflect the content this chunk is responsible for, not the overlap prefix.
-            start_seconds = int(round(content_start))
-            end_seconds = int(round(end_offset))
-            if end_seconds <= start_seconds:
-                end_seconds = start_seconds + 1
+        # Store content boundaries (not actual_start) so filename timestamps
+        # reflect the content this chunk is responsible for, not the overlap prefix.
+        start_seconds = int(round(content_start))
+        end_seconds = int(round(end_offset))
+        if end_seconds <= start_seconds:
+            end_seconds = start_seconds + 1
 
-            chunks.append(
-                LocalAudioChunk(
-                    path=str(output_path),
-                    start_seconds=start_seconds,
-                    end_seconds=end_seconds,
-                )
+        chunks.append(
+            LocalAudioChunk(
+                path=str(output_path),
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
             )
+        )
 
     return chunks
 
@@ -480,6 +492,14 @@ def upload_audio_file(
     ext = p.suffix.lower()
     if ext not in SUPPORTED_AUDIO_EXTENSIONS:
         raise ValueError(f"Unsupported audio type: {ext}. Supported: {SUPPORTED_AUDIO_EXTENSIONS}")
+
+    # Quarantine & deep media validation before FFmpeg or GCS/Vertex AI
+    validation = validate_quarantined_audio(p, p.name, require_malware_scan=False)
+    print(
+        f"  Security check passed: {validation.safe_filename} "
+        f"(sig={validation.detected_signature}, codec={validation.codec_name}, "
+        f"scan={validation.quarantine_status})"
+    )
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     upload_base = p.stem.replace(" ", "_")
