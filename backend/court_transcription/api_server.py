@@ -79,6 +79,10 @@ from .config import (
     RATE_LIMIT_UPLOADS,
     RATE_LIMIT_WINDOW_SECONDS,
     REQUIRE_EMAIL_VERIFIED,
+    SERVICE_AUTH_AUDIENCE,
+    SERVICE_AUTH_CLOCK_SKEW_SECONDS,
+    SERVICE_AUTH_ENABLED,
+    SERVICE_AUTH_KEYS_JSON,
     S3_BUCKET,
     S3_NAMESPACE,
     REPETITION_REPAIR_MIN_REMOVED,
@@ -115,6 +119,7 @@ from .temp_storage import (
     safe_unlink,
 )
 from .security import InMemoryRateLimiter, request_client_key
+from .service_auth import ServiceClaims, ServiceTokenError, verify_service_token
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
@@ -462,6 +467,9 @@ class AuthenticatedUser:
     username: str
     email: str
     token: str
+    auth_type: str = "firebase"
+    client_id: str = ""
+    scopes: frozenset[str] = frozenset()
 
 
 class EditedTranscriptRequest(BaseModel):
@@ -1146,6 +1154,51 @@ def _verify_firebase_claims(token: str) -> dict[str, Any]:
     return claims
 
 
+def _service_keyring() -> dict[str, str]:
+    if not SERVICE_AUTH_KEYS_JSON:
+        return {}
+    try:
+        raw = json.loads(SERVICE_AUTH_KEYS_JSON)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail="Service authentication keyring is not valid JSON.") from exc
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=500, detail="Service authentication keyring must be a JSON object.")
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _authenticate_service_token(token: str) -> AuthenticatedUser:
+    if not SERVICE_AUTH_ENABLED:
+        raise HTTPException(status_code=401, detail="Service authentication is not enabled.")
+    try:
+        claims: ServiceClaims = verify_service_token(
+            token,
+            _service_keyring(),
+            SERVICE_AUTH_AUDIENCE,
+            clock_skew_seconds=SERVICE_AUTH_CLOCK_SKEW_SECONDS,
+        )
+    except ServiceTokenError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Service authentication token could not be verified.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    court_slug = _slugify_court_room(claims.court_id)
+    return AuthenticatedUser(
+        uid=f"service:{claims.client_id}",
+        project_id=claims.audience,
+        court=claims.court_id,
+        court_slug=court_slug,
+        display_name=claims.client_id,
+        username=claims.client_id,
+        email="",
+        token=token,
+        auth_type="service",
+        client_id=claims.client_id,
+        scopes=claims.scopes,
+    )
+
+
 def _require_recent_authentication(claims: dict[str, Any]) -> None:
     """Require a recent interactive sign-in for privileged operations."""
     raw_auth_time = claims.get("auth_time")
@@ -1211,6 +1264,9 @@ def _require_authenticated_user(authorization: str | None = Header(default=None)
     if not token:
         raise HTTPException(status_code=401, detail="Authentication is required.")
 
+    if token.startswith("ist1."):
+        return _authenticate_service_token(token)
+
     claims = _verify_firebase_claims(token)
     expected_project_id = FIREBASE_PROJECT_ID
 
@@ -1231,6 +1287,18 @@ def _require_authenticated_user(authorization: str | None = Header(default=None)
         email=str(profile.get("email") or "").strip(),
         token=token,
     )
+
+
+def _require_scope(scope: str):
+    """Return a dependency enforcing a scope for service callers."""
+    def dependency(current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> AuthenticatedUser:
+        # Human Firebase users retain the existing role-based UI behavior.
+        # External service tokens must explicitly carry the required scope.
+        if current_user.auth_type == "service" and scope not in current_user.scopes and "*" not in current_user.scopes:
+            raise HTTPException(status_code=403, detail=f"Service token is missing the '{scope}' scope.")
+        return current_user
+
+    return dependency
 
 
 def _ensure_storage_key_in_court(key: str, court_slug: str) -> str:
@@ -3033,7 +3101,7 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/transcript-dates")
-def transcript_dates(current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> dict[str, Any]:
+def transcript_dates(current_user: AuthenticatedUser = Depends(_require_scope("read:transcripts"))) -> dict[str, Any]:
     # Prefer S3-backed listing if available
     if S3_BUCKET:
         try:
@@ -3067,7 +3135,7 @@ def transcript_dates(current_user: AuthenticatedUser = Depends(_require_authenti
 
 
 @app.get("/api/transcripts")
-def list_transcripts(date: str | None = None, current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> dict[str, Any]:
+def list_transcripts(date: str | None = None, current_user: AuthenticatedUser = Depends(_require_scope("read:transcripts"))) -> dict[str, Any]:
     date_value = _validate_date(date)
     # Prefer S3-backed listing when possible
     items = []
@@ -3111,7 +3179,7 @@ def list_transcripts(date: str | None = None, current_user: AuthenticatedUser = 
 
 
 @app.get("/api/transcripts/{item_id}")
-def get_transcript(item_id: str, current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> dict[str, Any]:
+def get_transcript(item_id: str, current_user: AuthenticatedUser = Depends(_require_scope("read:transcripts"))) -> dict[str, Any]:
     return _transcript_item(_resolve_item_dir(item_id, current_user.court_slug))
 
 
@@ -3121,7 +3189,7 @@ def save_edited_transcript(
     payload: EditedTranscriptRequest,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    current_user: AuthenticatedUser = Depends(_require_authenticated_user),
+    current_user: AuthenticatedUser = Depends(_require_scope("review:outputs")),
 ) -> Any:
     key_header = _resolve_idempotency_key(request, idempotency_key)
     folder = _resolve_item_dir(item_id, current_user.court_slug)
@@ -3157,7 +3225,7 @@ def finalize_transcript(
     payload: EditedTranscriptRequest,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    current_user: AuthenticatedUser = Depends(_require_authenticated_user),
+    current_user: AuthenticatedUser = Depends(_require_scope("approve:outputs")),
 ) -> Any:
     key_header = _resolve_idempotency_key(request, idempotency_key)
     folder = _resolve_item_dir(item_id, current_user.court_slug)
@@ -3176,7 +3244,7 @@ def generate_verified_outputs(
     payload: PostProcessRequest,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    current_user: AuthenticatedUser = Depends(_require_authenticated_user),
+    current_user: AuthenticatedUser = Depends(_require_scope("generate:outputs")),
 ) -> Any:
     key_header = _resolve_idempotency_key(request, idempotency_key)
     translate_langs = []
@@ -3228,7 +3296,7 @@ def generate_verified_outputs(
 def transcript_storage_file(
     item_id: str,
     name: str,
-    current_user: AuthenticatedUser = Depends(_require_authenticated_user),
+    current_user: AuthenticatedUser = Depends(_require_scope("download:outputs")),
 ) -> Response:
     folder = _resolve_item_dir(item_id, current_user.court_slug)
     key = _storage_key_for_named_file(folder, name)
@@ -3258,13 +3326,10 @@ def stream_transcript_file(
         supplied_token = authorization.split(" ", 1)[1].strip() if authorization and authorization.startswith("Bearer ") else (token or "").strip()
         if not supplied_token:
             raise HTTPException(status_code=401, detail="Authentication is required.")
-        claims = _verify_firebase_claims(supplied_token)
-        expected_project_id = FIREBASE_PROJECT_ID
-        uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
-        if not uid:
-            raise HTTPException(status_code=401, detail="Invalid token.")
-        profile = _fetch_firestore_user(expected_project_id, uid, supplied_token)
-        court_slug = _slugify_court_room(str(profile.get("court") or "").strip())
+        identity = _require_authenticated_user(f"Bearer {supplied_token}")
+        if identity.auth_type == "service" and "download:outputs" not in identity.scopes and "*" not in identity.scopes:
+            raise HTTPException(status_code=403, detail="Service token is missing the 'download:outputs' scope.")
+        court_slug = identity.court_slug
     except HTTPException:
         raise
     except Exception as exc:
@@ -3298,7 +3363,7 @@ def stream_transcript_file(
     )
 
 @app.get("/api/transcripts/{item_id}/audio")
-def transcript_audio(item_id: str, current_user: AuthenticatedUser = Depends(_require_authenticated_user)):
+def transcript_audio(item_id: str, current_user: AuthenticatedUser = Depends(_require_scope("download:outputs"))):
     folder = _resolve_item_dir(item_id, current_user.court_slug)
     metadata = _load_metadata(folder)
     s3_audio = metadata.get("s3AudioUri")
@@ -3314,7 +3379,7 @@ def transcript_audio(item_id: str, current_user: AuthenticatedUser = Depends(_re
 
 
 @app.get("/api/transcripts/{item_id}/download/{version}")
-def download_transcript(item_id: str, version: str, current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> Response:
+def download_transcript(item_id: str, version: str, current_user: AuthenticatedUser = Depends(_require_scope("download:outputs"))) -> Response:
     folder = _resolve_item_dir(item_id, current_user.court_slug)
     item = _transcript_item(folder)
     version = version.lower().strip()
@@ -3388,7 +3453,7 @@ def download_transcript(item_id: str, version: str, current_user: AuthenticatedU
     )
 
 @app.get("/api/transcripts/{item_id}/s3-presign")
-def s3_presign(item_id: str, name: str, current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> dict[str, str]:
+def s3_presign(item_id: str, name: str, current_user: AuthenticatedUser = Depends(_require_scope("download:outputs"))) -> dict[str, str]:
     folder = _resolve_item_dir(item_id, current_user.court_slug)
     key = _storage_key_for_named_file(folder, name)
     _ensure_storage_key_in_court(key, current_user.court_slug)
@@ -3403,7 +3468,7 @@ async def upload_audio(
     case_number: str = Form(""),
     hearing_date: str = Form(""),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    current_user: AuthenticatedUser = Depends(_require_authenticated_user),
+    current_user: AuthenticatedUser = Depends(_require_scope("write:transcriptions")),
 ) -> Any:
     key_header = _resolve_idempotency_key(request, idempotency_key)
     hearing_date = _validate_date(hearing_date)
@@ -3545,7 +3610,7 @@ async def upload_audio(
         raise
             
 @app.get("/api/jobs/{job_id}")
-def get_upload_job(job_id: str, current_user: AuthenticatedUser = Depends(_require_authenticated_user)) -> dict[str, Any]:
+def get_upload_job(job_id: str, current_user: AuthenticatedUser = Depends(_require_scope("read:jobs"))) -> dict[str, Any]:
     return _get_authorized_job(_validate_job_id(job_id), current_user)
 
 
