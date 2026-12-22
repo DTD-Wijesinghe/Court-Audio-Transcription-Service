@@ -29,7 +29,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .batch_jobs import (
     build_proceeding_chunks_jsonl,
@@ -62,7 +62,11 @@ from .config import (
     API_CORS_ALLOW_CREDENTIALS,
     API_CORS_ORIGINS,
     ALLOWED_HOSTS,
+    IDEMPOTENCY_MAX_ENTRIES,
+    IDEMPOTENCY_TTL_SECONDS,
     MAX_FILENAME_LENGTH,
+    MAX_JSON_BODY_BYTES,
+    MAX_TRANSCRIPT_CHARS,
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_FILES,
     MAX_CONCURRENT_AUDIO_JOBS,
@@ -98,6 +102,14 @@ from .s3_utils import (
     upload_text,
 )
 from .errors import classify_exception, code_for_http_status, error_info, error_payload
+from .idempotency import (
+    IdempotencyConflictError,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
+    InvalidIdempotencyKeyError,
+    compute_request_fingerprint,
+    validate_idempotency_key,
+)
 from .temp_storage import (
     cleanup_job_workspace,
     cleanup_stale_workspaces,
@@ -177,10 +189,23 @@ app.add_middleware(
     allow_origins=API_CORS_ORIGINS,
     allow_credentials=API_CORS_ALLOW_CREDENTIALS,
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Range", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Range", "X-Request-ID"],
+    expose_headers=[
+        "X-Request-ID",
+        "X-API-Version",
+        "Idempotency-Key",
+        "X-Idempotent-Replay",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "Retry-After",
+    ],
 )
 
 _rate_limiter = InMemoryRateLimiter()
+_idempotency_store: IdempotencyStore = InMemoryIdempotencyStore(
+    ttl_seconds=IDEMPOTENCY_TTL_SECONDS,
+    max_entries=IDEMPOTENCY_MAX_ENTRIES,
+)
 
 
 @app.middleware("http")
@@ -188,21 +213,60 @@ async def add_request_id(request: Request, call_next):
     supplied_request_id = request.headers.get("X-Request-ID", "").strip()
     request_id = supplied_request_id if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supplied_request_id) else uuid.uuid4().hex
     request.state.request_id = request_id
+    path = request.url.path
+    api_version = "v1" if path.startswith("/api/v1/") or path == "/api/v1" else ("legacy" if path.startswith("/api/") else "")
 
-    if request.method not in {"OPTIONS"} and not request.url.path.endswith("/health"):
+    raw_idempotency_key = request.headers.get("Idempotency-Key")
+    if raw_idempotency_key is not None:
+        try:
+            request.state.idempotency_key = validate_idempotency_key(raw_idempotency_key)
+        except InvalidIdempotencyKeyError as exc:
+            info = error_info("REQ-0001")
+            payload = error_payload(info, request_id)
+            payload["error"]["message"] = str(exc)
+            payload["detail"] = str(exc)
+            return JSONResponse(
+                status_code=400,
+                content=payload,
+                headers={"X-Request-ID": request_id},
+            )
+    else:
+        request.state.idempotency_key = None
+
+    content_type = (request.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if request.method in {"POST", "PUT", "PATCH"} and content_type != "multipart/form-data":
+        raw_len = request.headers.get("Content-Length")
+        if raw_len:
+            try:
+                if int(raw_len) > MAX_JSON_BODY_BYTES:
+                    info = error_info("REQ-0003")
+                    payload = error_payload(info, request_id)
+                    payload["error"]["message"] = f"Request body exceeds maximum allowed size of {MAX_JSON_BODY_BYTES} bytes."
+                    payload["detail"] = payload["error"]["message"]
+                    return JSONResponse(status_code=413, content=payload, headers={"X-Request-ID": request_id})
+            except ValueError:
+                info = error_info("REQ-0001")
+                return JSONResponse(status_code=400, content=error_payload(info, request_id), headers={"X-Request-ID": request_id})
+
+    rate_limit_headers: dict[str, str] = {}
+    if request.method not in {"OPTIONS"} and not path.endswith("/health"):
         bucket = "general"
         limit = RATE_LIMIT_REQUESTS
-        if request.url.path.startswith("/api/uploads"):
+        if path.startswith("/api/uploads") or path.startswith("/api/v1/uploads"):
             bucket = "uploads"
             limit = RATE_LIMIT_UPLOADS
-        elif request.url.path.startswith("/api/admin"):
+        elif path.startswith("/api/admin"):
             bucket = "admin"
             limit = RATE_LIMIT_ADMIN_REQUESTS
-        allowed, retry_after = _rate_limiter.check(
+        allowed, retry_after, remaining = _rate_limiter.check_quota(
             f"{bucket}:{request_client_key(request)}",
             limit,
             RATE_LIMIT_WINDOW_SECONDS,
         )
+        rate_limit_headers = {
+            "X-RateLimit-Limit": str(limit),
+            "X-RateLimit-Remaining": str(remaining),
+        }
         if not allowed:
             info = error_info("SRV-0003")
             response = JSONResponse(
@@ -210,6 +274,8 @@ async def add_request_id(request: Request, call_next):
                 content=error_payload(info, request_id),
                 headers={
                     "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(limit),
+                    "X-RateLimit-Remaining": "0",
                     "X-Content-Type-Options": "nosniff",
                     "X-Frame-Options": "DENY",
                     "Referrer-Policy": "no-referrer",
@@ -217,10 +283,16 @@ async def add_request_id(request: Request, call_next):
                 },
             )
             response.headers["X-Request-ID"] = request_id
+            if api_version:
+                response.headers["X-API-Version"] = api_version
             return response
 
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
+    if api_version:
+        response.headers.setdefault("X-API-Version", api_version)
+    for header_name, header_val in rate_limit_headers.items():
+        response.headers.setdefault(header_name, header_val)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -401,12 +473,112 @@ class AuthenticatedUser:
 
 
 class EditedTranscriptRequest(BaseModel):
-    content: str
+    content: str = Field(..., min_length=1, max_length=MAX_TRANSCRIPT_CHARS)
 
 
 class PostProcessRequest(BaseModel):
-    translation_languages: list[str] = []
+    translation_languages: list[str] = Field(default_factory=list, max_length=3)
     include_summary: bool = False
+
+
+VALID_JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_job_id(job_id: str) -> str:
+    cleaned = (job_id or "").strip()
+    if not VALID_JOB_ID.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid job id.")
+    return cleaned
+
+
+def _resolve_idempotency_key(request: Request, header_value: str | None) -> str | None:
+    cached = getattr(request.state, "idempotency_key", None)
+    if cached is not None:
+        return cached
+    try:
+        return validate_idempotency_key(header_value)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _run_idempotent(
+    request: Request,
+    user: AuthenticatedUser,
+    idempotency_key: str | None,
+    fingerprint_payload: Any,
+    action: Any,
+    *,
+    status_code: int = 200,
+) -> Any:
+    if not idempotency_key:
+        return action()
+
+    scope_key = f"{user.uid}:{request.method}:{request.url.path}:{idempotency_key}"
+    fingerprint = compute_request_fingerprint(request.method, request.url.path, user.uid, fingerprint_payload)
+    try:
+        state, entry = _idempotency_store.acquire(scope_key, fingerprint)
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if state == "replay" and entry is not None:
+        return JSONResponse(
+            status_code=entry.status_code,
+            content=entry.body,
+            headers={"Idempotency-Key": idempotency_key, "X-Idempotent-Replay": "true"},
+        )
+
+    try:
+        result = action()
+    except Exception:
+        _idempotency_store.release(scope_key)
+        raise
+
+    _idempotency_store.complete(scope_key, fingerprint, status_code, result)
+    return JSONResponse(
+        status_code=status_code,
+        content=result,
+        headers={"Idempotency-Key": idempotency_key, "X-Idempotent-Replay": "false"},
+    )
+
+
+async def _run_idempotent_async(
+    request: Request,
+    user: AuthenticatedUser,
+    idempotency_key: str | None,
+    fingerprint_payload: Any,
+    action: Any,
+    *,
+    status_code: int = 200,
+) -> Any:
+    if not idempotency_key:
+        return await action()
+
+    scope_key = f"{user.uid}:{request.method}:{request.url.path}:{idempotency_key}"
+    fingerprint = compute_request_fingerprint(request.method, request.url.path, user.uid, fingerprint_payload)
+    try:
+        state, entry = _idempotency_store.acquire(scope_key, fingerprint)
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if state == "replay" and entry is not None:
+        return JSONResponse(
+            status_code=entry.status_code,
+            content=entry.body,
+            headers={"Idempotency-Key": idempotency_key, "X-Idempotent-Replay": "true"},
+        )
+
+    try:
+        result = await action()
+    except Exception:
+        _idempotency_store.release(scope_key)
+        raise
+
+    _idempotency_store.complete(scope_key, fingerprint, status_code, result)
+    return JSONResponse(
+        status_code=status_code,
+        content=result,
+        headers={"Idempotency-Key": idempotency_key, "X-Idempotent-Replay": "false"},
+    )
 
 
 def _finalize_vertex_job(job_id: str, job_data: dict) -> None:
@@ -3015,41 +3187,66 @@ def get_transcript(item_id: str, current_user: AuthenticatedUser = Depends(_requ
 def save_edited_transcript(
     item_id: str,
     payload: EditedTranscriptRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user: AuthenticatedUser = Depends(_require_scope("review:outputs")),
-) -> dict[str, Any]:
+) -> Any:
+    key_header = _resolve_idempotency_key(request, idempotency_key)
     folder = _resolve_item_dir(item_id, current_user.court_slug)
-    # Upload edited transcript to S3 and update metadata.
-    try:
-        key = f"{_storage_prefix_for_folder(folder)}/edited_transcript.txt"
-        upload_text(S3_BUCKET, key, payload.content, content_type="text/plain; charset=utf-8", region=AWS_REGION)
-        stat_time = _now_colombo().isoformat(timespec="seconds")
-        s3_entry = {"name": "edited_transcript.txt", "s3Key": key, "size": len(payload.content.encode("utf-8")), "updatedAt": stat_time}
-        meta = _load_metadata(folder)
-        files = meta.get("s3Files", [])
-        files = [f for f in files if f.get("name") != "edited_transcript.txt"]
-        files.append(s3_entry)
-        _update_metadata(folder, s3Files=files, finalized=False, finalizedAt="")
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not save edited transcript to S3: {exc}") from exc
-    return _transcript_item(folder)
+
+    def _execute() -> dict[str, Any]:
+        # Upload edited transcript to S3 and update metadata.
+        try:
+            key = f"{_storage_prefix_for_folder(folder)}/edited_transcript.txt"
+            upload_text(S3_BUCKET, key, payload.content, content_type="text/plain; charset=utf-8", region=AWS_REGION)
+            stat_time = _now_colombo().isoformat(timespec="seconds")
+            s3_entry = {"name": "edited_transcript.txt", "s3Key": key, "size": len(payload.content.encode("utf-8")), "updatedAt": stat_time}
+            meta = _load_metadata(folder)
+            files = meta.get("s3Files", [])
+            files = [f for f in files if f.get("name") != "edited_transcript.txt"]
+            files.append(s3_entry)
+            _update_metadata(folder, s3Files=files, finalized=False, finalizedAt="")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not save edited transcript to S3: {exc}") from exc
+        return _transcript_item(folder)
+
+    return _run_idempotent(
+        request,
+        current_user,
+        key_header,
+        {"item_id": item_id, "content": payload.content},
+        _execute,
+    )
 
 
 @app.post("/api/transcripts/{item_id}/finalize")
 def finalize_transcript(
     item_id: str,
     payload: EditedTranscriptRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user: AuthenticatedUser = Depends(_require_scope("approve:outputs")),
-) -> dict[str, Any]:
+) -> Any:
+    key_header = _resolve_idempotency_key(request, idempotency_key)
     folder = _resolve_item_dir(item_id, current_user.court_slug)
-    return _write_finalized_transcript(folder, payload.content)
+    return _run_idempotent(
+        request,
+        current_user,
+        key_header,
+        {"item_id": item_id, "content": payload.content},
+        lambda: _write_finalized_transcript(folder, payload.content),
+    )
 
 
 @app.post("/api/transcripts/{item_id}/post-process")
 def generate_verified_outputs(
     item_id: str,
     payload: PostProcessRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user: AuthenticatedUser = Depends(_require_scope("generate:outputs")),
-) -> dict[str, Any]:
+) -> Any:
+    key_header = _resolve_idempotency_key(request, idempotency_key)
     translate_langs = []
     for lang in payload.translation_languages:
         if lang not in LANGUAGE_NAMES:
@@ -3064,26 +3261,35 @@ def generate_verified_outputs(
     if not metadata.get("finalized"):
         raise HTTPException(status_code=400, detail="Verify and finalize the transcript before generating proceedings or translations.")
 
-    job_id = uuid.uuid4().hex
-    _set_job(
-        job_id,
-        id=job_id,
-        status="queued",
-        message="Verified transcript received by backend",
-        created_at=_now_colombo().isoformat(timespec="seconds"),
-        translations=translate_langs,
-        includeSummary=payload.include_summary,
-        court=current_user.court,
-        courtSlug=current_user.court_slug,
-        uploaderUid=current_user.uid,
+    def _execute() -> dict[str, Any]:
+        job_id = uuid.uuid4().hex
+        _set_job(
+            job_id,
+            id=job_id,
+            status="queued",
+            message="Verified transcript received by backend",
+            created_at=_now_colombo().isoformat(timespec="seconds"),
+            translations=translate_langs,
+            includeSummary=payload.include_summary,
+            court=current_user.court,
+            courtSlug=current_user.court_slug,
+            uploaderUid=current_user.uid,
+        )
+        worker = threading.Thread(
+            target=_process_post_processing_job,
+            args=(job_id, item_id, current_user.court_slug, translate_langs, payload.include_summary),
+            daemon=True,
+        )
+        worker.start()
+        return _get_job(job_id)
+
+    return _run_idempotent(
+        request,
+        current_user,
+        key_header,
+        {"item_id": item_id, "translation_languages": translate_langs, "include_summary": payload.include_summary},
+        _execute,
     )
-    worker = threading.Thread(
-        target=_process_post_processing_job,
-        args=(job_id, item_id, current_user.court_slug, translate_langs, payload.include_summary),
-        daemon=True,
-    )
-    worker.start()
-    return _get_job(job_id)
 
 
 @app.get("/api/transcripts/{item_id}/file")
@@ -3261,8 +3467,10 @@ async def upload_audio(
     files: list[UploadFile] = File(...),
     case_number: str = Form(""),
     hearing_date: str = Form(""),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user: AuthenticatedUser = Depends(_require_scope("write:transcriptions")),
-) -> dict[str, Any]:
+) -> Any:
+    key_header = _resolve_idempotency_key(request, idempotency_key)
     hearing_date = _validate_date(hearing_date)
     case_number = case_number.strip()
     case_folder = _sanitize_case_number(case_number)
@@ -3286,98 +3494,128 @@ async def upload_audio(
             await file.close()
         raise HTTPException(status_code=507, detail=error_info("SRV-0001").message)
 
-    job_id = uuid.uuid4().hex
-    workspace: Path | None = None
-    handed_to_worker = False
-    try:
-        workspace = create_job_workspace(job_id)
-        original_dir = workspace / "original"
-        local_paths = []
-        audio_file_names = []
-        total = 0
-        next_capacity_check = 64 * 1024 * 1024
+    fingerprint_payload = {
+        "case_number": case_number,
+        "hearing_date": hearing_date,
+        "files": [
+            {"filename": f.filename or "", "size": getattr(f, "size", None), "content_type": f.content_type or ""}
+            for f in files
+        ],
+    }
 
-        for i, file in enumerate(files):
-            original, original_ext = _validate_upload_file(file)
+    async def _execute() -> dict[str, Any]:
+        job_id = uuid.uuid4().hex
+        workspace: Path | None = None
+        handed_to_worker = False
+        try:
+            workspace = create_job_workspace(job_id)
+            original_dir = workspace / "original"
+            local_paths = []
+            audio_file_names = []
+            total = 0
+            next_capacity_check = 64 * 1024 * 1024
 
-            ts = _now_colombo().strftime('%H-%M-%S')
-            suffix = f"_{i + 1}" if len(files) > 1 else ""
-            audio_file_name = f"{current_user.court_slug}_{case_folder}_{hearing_date}_{ts}{suffix}{original_ext}"
-            local_path = original_dir / audio_file_name
+            for i, file in enumerate(files):
+                original, original_ext = _validate_upload_file(file)
 
-            try:
-                with local_path.open("wb") as out:
-                    while True:
-                        chunk = await file.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > MAX_UPLOAD_BYTES:
-                            raise HTTPException(status_code=413, detail="Total files too large. Maximum is 2 GB.")
-                        if total >= next_capacity_check:
-                            capacity_ok, _ = has_capacity(total)
-                            if not capacity_ok:
-                                raise HTTPException(status_code=507, detail=error_info("SRV-0001").message)
-                            next_capacity_check += 64 * 1024 * 1024
-                        out.write(chunk)
-            finally:
-                await file.close()
+                ts = _now_colombo().strftime('%H-%M-%S')
+                suffix = f"_{i + 1}" if len(files) > 1 else ""
+                audio_file_name = f"{current_user.court_slug}_{case_folder}_{hearing_date}_{ts}{suffix}{original_ext}"
+                local_path = original_dir / audio_file_name
 
-            local_paths.append(str(local_path))
-            audio_file_names.append(audio_file_name)
-
-        _set_job(
-        job_id,
-        id=job_id,
-        status="uploaded_to_backend",
-        message=f"{len(files)} audio file(s) received; background processing started",
-        created_at=_now_colombo().isoformat(timespec="seconds"),
-        fileName=audio_file_names[0],
-        fileNames=audio_file_names,
-        fileSize=total,
-        hearingDate=hearing_date,
-        caseNumber=case_number,
-        court=current_user.court,
-        courtSlug=current_user.court_slug,
-        uploaderUid=current_user.uid,
-    )
-
-        worker = threading.Thread(
-            target=_process_upload_job,
-            args=(job_id, local_paths, str(workspace)),
-            kwargs={
-            "case_number": case_number,
-            "case_folder": case_folder,
-            "hearing_date": hearing_date,
-            "court": current_user.court,
-            "court_slug": current_user.court_slug,
-            "uploaded_by": current_user.display_name or current_user.username or current_user.email,
-            "uploader_uid": current_user.uid,
-            "stored_audio_names": audio_file_names,
-            "translate_langs": [],
-            "include_summary": False,
-            },
-            daemon=True,
-        )
-        worker.start()
-        handed_to_worker = True
-        return _get_job(job_id)
-    finally:
-        if not handed_to_worker:
-            for file in files:
                 try:
+                    with local_path.open("wb") as out:
+                        while True:
+                            chunk = await file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > MAX_UPLOAD_BYTES:
+                                raise HTTPException(status_code=413, detail="Total files too large. Maximum is 2 GB.")
+                            if total >= next_capacity_check:
+                                capacity_ok, _ = has_capacity(total)
+                                if not capacity_ok:
+                                    raise HTTPException(status_code=507, detail=error_info("SRV-0001").message)
+                                next_capacity_check += 64 * 1024 * 1024
+                            out.write(chunk)
+                finally:
                     await file.close()
-                except Exception:
-                    pass
-            if workspace is not None:
-                try:
-                    cleanup_job_workspace(workspace)
-                except Exception:
-                    pass
+
+                local_paths.append(str(local_path))
+                audio_file_names.append(audio_file_name)
+
+            _set_job(
+                job_id,
+                id=job_id,
+                status="uploaded_to_backend",
+                message=f"{len(files)} audio file(s) received; background processing started",
+                created_at=_now_colombo().isoformat(timespec="seconds"),
+                fileName=audio_file_names[0],
+                fileNames=audio_file_names,
+                fileSize=total,
+                hearingDate=hearing_date,
+                caseNumber=case_number,
+                court=current_user.court,
+                courtSlug=current_user.court_slug,
+                uploaderUid=current_user.uid,
+            )
+
+            worker = threading.Thread(
+                target=_process_upload_job,
+                args=(job_id, local_paths, str(workspace)),
+                kwargs={
+                    "case_number": case_number,
+                    "case_folder": case_folder,
+                    "hearing_date": hearing_date,
+                    "court": current_user.court,
+                    "court_slug": current_user.court_slug,
+                    "uploaded_by": current_user.display_name or current_user.username or current_user.email,
+                    "uploader_uid": current_user.uid,
+                    "stored_audio_names": audio_file_names,
+                    "translate_langs": [],
+                    "include_summary": False,
+                },
+                daemon=True,
+            )
+            worker.start()
+            handed_to_worker = True
+            return _get_job(job_id)
+        finally:
+            if not handed_to_worker:
+                for file in files:
+                    try:
+                        await file.close()
+                    except Exception:
+                        pass
+                if workspace is not None:
+                    try:
+                        cleanup_job_workspace(workspace)
+                    except Exception:
+                        pass
+
+    try:
+        return await _run_idempotent_async(
+            request,
+            current_user,
+            key_header,
+            fingerprint_payload,
+            _execute,
+        )
+    except HTTPException:
+        for file in files:
+            try:
+                await file.close()
+            except Exception:
+                pass
+        raise
             
 @app.get("/api/jobs/{job_id}")
 def get_upload_job(job_id: str, current_user: AuthenticatedUser = Depends(_require_scope("read:jobs"))) -> dict[str, Any]:
-    return _get_authorized_job(job_id, current_user)
+    return _get_authorized_job(_validate_job_id(job_id), current_user)
+
+
+def get_v1_openapi() -> dict[str, Any]:
+    return app.openapi()
 
 
 # ---------------------------------------------------------------------------
@@ -3386,6 +3624,7 @@ def get_upload_job(job_id: str, current_user: AuthenticatedUser = Depends(_requi
 v1_router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 v1_router.add_api_route("/health", health, methods=["GET"], tags=["System"], summary="Health check")
+v1_router.add_api_route("/openapi.json", get_v1_openapi, methods=["GET"], tags=["System"], summary="OpenAPI 3.1 schema", include_in_schema=False)
 v1_router.add_api_route("/uploads", upload_audio, methods=["POST"], tags=["Audio Upload"], summary="Upload audio file(s) and start a transcription job")
 v1_router.add_api_route("/jobs/{job_id}", get_upload_job, methods=["GET"], tags=["Jobs"], summary="Get transcription job status")
 v1_router.add_api_route("/transcript-dates", transcript_dates, methods=["GET"], tags=["Transcripts"], summary="List dates that have transcripts")
@@ -3398,5 +3637,6 @@ v1_router.add_api_route("/transcripts/{item_id}/audio", transcript_audio, method
 v1_router.add_api_route("/transcripts/{item_id}/stream", stream_transcript_file, methods=["GET"], tags=["Downloads"], summary="Stream audio with HTTP range support")
 v1_router.add_api_route("/transcripts/{item_id}/download/{version}", download_transcript, methods=["GET"], tags=["Downloads"], summary="Download a versioned transcript (original, edited, final, srt, summary, translation_combined)")
 v1_router.add_api_route("/transcripts/{item_id}/file", transcript_storage_file, methods=["GET"], tags=["Downloads"], summary="Get a named file from storage for a transcript")
+v1_router.add_api_route("/transcripts/{item_id}/s3-presign", s3_presign, methods=["GET"], tags=["Downloads"], summary="Get a storage URL for a named transcript file")
 
 app.include_router(v1_router)

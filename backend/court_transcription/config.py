@@ -93,6 +93,10 @@ RATE_LIMIT_ADMIN_REQUESTS = max(1, int(os.getenv("RATE_LIMIT_ADMIN_REQUESTS", "6
 MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024))))
 MAX_UPLOAD_FILES = max(1, int(os.getenv("MAX_UPLOAD_FILES", "16")))
 MAX_FILENAME_LENGTH = max(32, int(os.getenv("MAX_FILENAME_LENGTH", "180")))
+MAX_JSON_BODY_BYTES = max(1024, int(os.getenv("MAX_JSON_BODY_BYTES", str(5 * 1024 * 1024))))
+MAX_TRANSCRIPT_CHARS = max(1000, int(os.getenv("MAX_TRANSCRIPT_CHARS", "5000000")))
+IDEMPOTENCY_TTL_SECONDS = max(60, int(os.getenv("IDEMPOTENCY_TTL_SECONDS", "86400")))
+IDEMPOTENCY_MAX_ENTRIES = max(100, int(os.getenv("IDEMPOTENCY_MAX_ENTRIES", "10000")))
 S3_SERVER_SIDE_ENCRYPTION = os.getenv("S3_SERVER_SIDE_ENCRYPTION", "AES256").strip() or "AES256"
 
 # Local temporary-storage safety. Permanent transcripts/audio remain in S3/GCS.

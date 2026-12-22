@@ -42,6 +42,8 @@ paths:
       summary: Upload audio file(s) and create a transcription job
       tags:
         - Audio Upload
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -89,8 +91,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -598,7 +604,64 @@ paths:
 
 # ─── Components ──────────────────────────────────────────────────────────────
 
+  /api/v1/openapi.json:
+    get:
+      operationId: getOpenApiSpec
+      summary: Retrieve OpenAPI 3.1 JSON specification
+      tags:
+        - System
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.1 specification document
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/transcripts/{item_id}/s3-presign:
+    get:
+      operationId: presignTranscriptFile
+      summary: Get a storage URL for a named transcript file
+      tags:
+        - Downloads
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Storage URL for the requested file
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url:
+                    type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
 components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional idempotency key (1-128 chars `[A-Za-z0-9._:-]+`) for safe retries on mutating requests.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9._:-]{1,128}$"
+        example: "550e8400-e29b-41d4-a716-446655440000"
   securitySchemes:
     BearerAuth:
       type: http
@@ -879,6 +942,32 @@ components:
               message: "File exceeds maximum allowed upload size"
               category: "validation"
               retryable: false
+
+    Conflict:
+      description: Idempotency key conflict (in-flight duplicate or payload mismatch)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "REQ-0001"
+              message: "Idempotency-Key was already used with a different request payload."
+              category: "validation"
+              retryable: false
+
+    TooManyRequests:
+      description: Rate limit exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "SRV-0003"
+              message: "The server is processing the maximum number of audio jobs. Please try again shortly."
+              category: "server_capacity"
+              retryable: true
 
     InternalServerError:
       description: Unexpected server error
