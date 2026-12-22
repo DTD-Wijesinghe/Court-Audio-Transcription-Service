@@ -4,7 +4,10 @@ import json
 import logging
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows does not provide the POSIX 'resource' module
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -148,7 +151,8 @@ def _build_resource_limiter(memory_mb: int, cpu_seconds: int):
     """Apply OS-level resource limits to FFmpeg/ffprobe child processes (Linux/POSIX)."""
 
     def _limit() -> None:
-        if os.name != "posix":
+        def _limit() -> None:
+        if os.name != "posix" or resource is None:
             return
         mem_bytes = memory_mb * 1024 * 1024
         try:
