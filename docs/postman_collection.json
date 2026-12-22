@@ -55,6 +55,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "body": {
@@ -115,6 +121,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -162,6 +174,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -193,6 +211,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -231,6 +255,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -403,6 +433,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -456,6 +492,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -476,6 +518,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -496,6 +544,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -516,6 +570,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -536,6 +596,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -556,6 +622,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
@@ -576,6 +648,12 @@
                 "key": "Authorization",
                 "value": "Bearer {{firebase_token}}",
                 "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text",
+                "description": "Optional idempotency key for safe retries"
               }
             ],
             "url": {
