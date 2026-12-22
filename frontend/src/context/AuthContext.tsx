@@ -26,6 +26,31 @@ interface AuthContextType {
   refreshUser: () => Promise<void>
 }
 
+const VALID_ROLES = new Set<User['role']>([
+  'System Administrator',
+  'Staff User',
+  'Judge',
+])
+
+function readUserProfile(firebaseUser: import('firebase/auth').User, data: Record<string, unknown>): User | null {
+  const role = data.role
+  if (!VALID_ROLES.has(role as User['role'])) return null
+
+  const username = typeof data.username === 'string' ? data.username.trim() : ''
+  const displayName = typeof data.displayName === 'string' ? data.displayName.trim() : ''
+  const court = typeof data.court === 'string' ? data.court.trim() : ''
+  if (!username || !displayName) return null
+
+  return {
+    uid: firebaseUser.uid,
+    username,
+    email: firebaseUser.email ?? (typeof data.email === 'string' ? data.email : ''),
+    role: role as User['role'],
+    court,
+    displayName,
+  }
+}
+
 const AuthContext = createContext<AuthContextType | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -38,28 +63,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (firebaseUser) {
         try {
           const snap = await getDoc(doc(db, 'users', firebaseUser.uid))
-          console.log('Firestore user doc exists:', snap.exists()) // ← add debug
-          console.log('Firestore data:', snap.data()) 
-
           if (snap.exists()) {
-            const data = snap.data()
-            console.log('Role from Firestore:', data.role)
-            setUser({
-              uid:         firebaseUser.uid,
-              username:    data.username,
-              email:       data.email ?? '',
-              role:        data.role,
-              court:       data.court ?? '',
-              displayName: data.displayName,
-            })
+            const nextUser = readUserProfile(firebaseUser, snap.data())
+            if (!nextUser) {
+              await signOut(auth)
+              setUser(null)
+            } else {
+              setUser(nextUser)
+            }
           } else {
-            console.log('No Firestore doc found for uid:', firebaseUser.uid)
-            // Firestore doc missing — sign out
             await signOut(auth)
             setUser(null)
           }
-        } catch (err){
-          console.error('Firestore read error:', err)
+        } catch {
           setUser(null)
         } finally {
           setLoading(false)
@@ -101,15 +117,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const snap = await getDoc(doc(db, 'users', firebaseUser.uid))
   if (snap.exists()) {
-    const data = snap.data()
-    setUser({
-      uid:         firebaseUser.uid,
-      username:    data.username,
-      email:       data.email ?? '',
-      role:        data.role,
-      court:       data.court ?? '',
-      displayName: data.displayName,
-    })
+    const nextUser = readUserProfile(firebaseUser, snap.data())
+    if (nextUser) setUser(nextUser)
   }
 }
 

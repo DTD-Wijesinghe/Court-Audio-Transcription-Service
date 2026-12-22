@@ -74,6 +74,10 @@ ALLOWED_HOSTS = _csv_env("ALLOWED_HOSTS", "localhost,127.0.0.1")
 REQUIRE_EMAIL_VERIFIED = os.getenv("REQUIRE_EMAIL_VERIFIED", "true").strip().lower() in (
     "1", "true", "yes", "y"
 )
+# Administrative endpoints require a recently authenticated Firebase session.
+# This limits the impact of a stolen long-lived browser token while keeping
+# ordinary upload/transcription sessions usable.
+MAX_ADMIN_AUTH_AGE_SECONDS = max(60, int(os.getenv("MAX_ADMIN_AUTH_AGE_SECONDS", "900")))
 RATE_LIMIT_WINDOW_SECONDS = max(1, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")))
 RATE_LIMIT_REQUESTS = max(1, int(os.getenv("RATE_LIMIT_REQUESTS", "120")))
 RATE_LIMIT_UPLOADS = max(1, int(os.getenv("RATE_LIMIT_UPLOADS", "10")))

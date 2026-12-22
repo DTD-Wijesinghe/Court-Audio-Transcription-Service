@@ -1,0 +1,82 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+             == 'System Administrator';
+    }
+
+    function validRole(role) {
+      return role in ['System Administrator', 'Staff User', 'Judge'];
+    }
+
+    function validUserDocument() {
+      return request.resource.data.keys().hasOnly([
+        'username', 'email', 'displayName', 'role', 'court', 'createdAt'
+      ])
+      && request.resource.data.username is string
+      && request.resource.data.email is string
+      && request.resource.data.displayName is string
+      && request.resource.data.role is string
+      && validRole(request.resource.data.role)
+      && request.resource.data.court is string
+      && request.resource.data.username.size() >= 3
+      && request.resource.data.username.size() <= 80
+      && request.resource.data.email.size() >= 3
+      && request.resource.data.email.size() <= 254
+      && request.resource.data.displayName.size() >= 1
+      && request.resource.data.displayName.size() <= 160
+      && (
+        request.resource.data.role == 'System Administrator'
+          ? request.resource.data.court == ''
+          : request.resource.data.court.size() >= 1
+      );
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && validUserDocument();
+      allow update: if isAdmin() && validUserDocument();
+      allow delete: if isAdmin() && request.auth.uid != uid;
+    }
+
+    match /usernames/{username} {
+      // Required by the current username-login lookup. Enumeration and writes
+      // remain blocked for unauthenticated clients.
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['email', 'uid'])
+        && request.resource.data.email is string
+        && request.resource.data.uid is string;
+      allow delete: if isAdmin();
+    }
+
+    match /courts/{courtId} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['name'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1
+        && request.resource.data.name.size() <= 160;
+      allow update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['name'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1
+        && request.resource.data.name.size() <= 160;
+      allow delete: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

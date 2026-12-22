@@ -10,6 +10,7 @@ API_CORS_ORIGINS=https://your-approved-client.example
 API_CORS_ALLOW_CREDENTIALS=false
 ALLOWED_HOSTS=api.example.com
 REQUIRE_EMAIL_VERIFIED=true
+MAX_ADMIN_AUTH_AGE_SECONDS=900
 RATE_LIMIT_WINDOW_SECONDS=60
 RATE_LIMIT_REQUESTS=120
 RATE_LIMIT_UPLOADS=10
@@ -28,7 +29,27 @@ S3_SERVER_SIDE_ENCRYPTION=AES256
 - User profiles are loaded from Firestore after token verification.
 - Transcript and job access is restricted to the authenticated user's court.
 - Admin endpoints require the `System Administrator` Firestore role.
+- Admin endpoints also require a recent interactive Firebase authentication event
+  (`auth_time`). The default maximum age is 15 minutes and can be changed with
+  `MAX_ADMIN_AUTH_AGE_SECONDS`.
+- Firestore access is defined in the repository root `firestore.rules`: users
+  can read their own profile, administrators can manage the directory, and
+  only administrators can write user/court records. Unknown collections are
+  denied by default.
 - Audio streaming accepts a query token only for compatibility with the existing browser audio player. External clients should send the bearer header instead.
+
+Deploy the rules from a trusted workstation after reviewing the Firebase
+project selected by the CLI:
+
+```bash
+firebase use <project-id>
+firebase deploy --only firestore:rules
+```
+
+The current username-login flow requires a single-document `get` on
+`usernames/{username}` before Firebase Authentication starts. Collection
+enumeration remains denied. A future migration to email login can remove this
+compatibility read completely.
 
 ## Storage controls
 

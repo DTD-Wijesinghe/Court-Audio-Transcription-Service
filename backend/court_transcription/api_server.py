@@ -68,6 +68,7 @@ from .config import (
     MAX_CONCURRENT_AUDIO_JOBS,
     MAX_JOBS_PER_COURT,         
     MAX_QUEUED_AUDIO_JOBS,   
+    MAX_ADMIN_AUTH_AGE_SECONDS,
     OUTPUT_BUCKET,
     RATE_LIMIT_ADMIN_REQUESTS,
     RATE_LIMIT_REQUESTS,
@@ -971,6 +972,26 @@ def _verify_firebase_claims(token: str) -> dict[str, Any]:
     if REQUIRE_EMAIL_VERIFIED and claims.get("email_verified") is not True:
         raise HTTPException(status_code=403, detail="The account email address has not been verified.")
     return claims
+
+
+def _require_recent_authentication(claims: dict[str, Any]) -> None:
+    """Require a recent interactive sign-in for privileged operations."""
+    raw_auth_time = claims.get("auth_time")
+    try:
+        auth_time = int(raw_auth_time)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Recent administrator authentication is required.",
+        ) from exc
+
+    now = int(time.time())
+    if auth_time > now + 60 or now - auth_time > MAX_ADMIN_AUTH_AGE_SECONDS:
+        raise HTTPException(
+            status_code=401,
+            detail="Recent administrator authentication is required.",
+            headers={"WWW-Authenticate": "Bearer error=\"insufficient_user_authentication\""},
+        )
 
 
 def _firestore_value(value: dict[str, Any]) -> Any:
@@ -2483,6 +2504,7 @@ def _require_admin_user(authorization: str | None = Header(default=None)) -> Aut
         raise HTTPException(status_code=401, detail="Authentication is required.")
 
     claims = _verify_firebase_claims(token)
+    _require_recent_authentication(claims)
     expected_project_id = FIREBASE_PROJECT_ID
 
     uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
