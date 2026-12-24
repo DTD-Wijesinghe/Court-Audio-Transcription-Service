@@ -82,6 +82,13 @@ SERVICE_AUTH_ENABLED = os.getenv("SERVICE_AUTH_ENABLED", "false").strip().lower(
 SERVICE_AUTH_KEYS_JSON = os.getenv("SERVICE_AUTH_KEYS_JSON", "{}").strip()
 SERVICE_AUTH_AUDIENCE = os.getenv("SERVICE_AUTH_AUDIENCE", "intelliscribe-api").strip()
 SERVICE_AUTH_CLOCK_SKEW_SECONDS = max(0, int(os.getenv("SERVICE_AUTH_CLOCK_SKEW_SECONDS", "60")))
+# Keep authentication verification on every request, but avoid repeatedly
+# fetching the same user's Firestore profile during a short-lived session.
+FIRESTORE_PROFILE_CACHE_SECONDS = max(0, int(os.getenv("FIRESTORE_PROFILE_CACHE_SECONDS", "60")))
+# Short polling keeps completed Vertex/batch stages from sitting idle while
+# retaining environment-variable control for lower-cost deployments.
+VERTEX_JOB_POLL_INTERVAL_SECONDS = max(2, int(os.getenv("VERTEX_JOB_POLL_INTERVAL_SECONDS", "10")))
+BATCH_JOB_POLL_INTERVAL_SECONDS = max(2, int(os.getenv("BATCH_JOB_POLL_INTERVAL_SECONDS", "5")))
 # Administrative endpoints require a recently authenticated Firebase session.
 # This limits the impact of a stolen long-lived browser token while keeping
 # ordinary upload/transcription sessions usable.

@@ -83,6 +83,8 @@ from .config import (
     SERVICE_AUTH_CLOCK_SKEW_SECONDS,
     SERVICE_AUTH_ENABLED,
     SERVICE_AUTH_KEYS_JSON,
+    FIRESTORE_PROFILE_CACHE_SECONDS,
+    VERTEX_JOB_POLL_INTERVAL_SECONDS,
     S3_BUCKET,
     S3_NAMESPACE,
     REPETITION_REPAIR_MIN_REMOVED,
@@ -415,6 +417,12 @@ def _recover_jobs_from_s3() -> None:
 
 jobs: dict[str, dict[str, Any]] = {}
 jobs_lock = threading.Lock()
+
+# Firebase tokens are still cryptographically verified on every request. This
+# short-lived cache only avoids repeating the Firestore profile lookup for the
+# same user while navigating the UI.
+_firestore_profile_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_firestore_profile_cache_lock = threading.Lock()
 
 # Operational event buffer 
 _event_buffer: collections.deque = collections.deque(maxlen=1000)
@@ -864,7 +872,7 @@ def _finalize_vertex_job(job_id: str, job_data: dict) -> None:
 def _poll_vertex_jobs() -> None:
     """
     Runs forever in a background daemon thread.
-    Every 60 seconds, checks all jobs with status='processing'.
+    Checks all jobs with status='processing' at a short configurable interval.
     When Vertex AI reports success → calls _finalize_vertex_job.
     """
     from google import genai
@@ -872,7 +880,7 @@ def _poll_vertex_jobs() -> None:
 
     print("[poller] Vertex AI job poller started")
     while True:
-        time.sleep(60)
+        time.sleep(VERTEX_JOB_POLL_INTERVAL_SECONDS)
         try:
             with jobs_lock:
                 pending = [
@@ -1238,6 +1246,14 @@ def _firestore_value(value: dict[str, Any]) -> Any:
 
 
 def _fetch_firestore_user(project_id: str, uid: str, token: str) -> dict[str, Any]:
+    cache_key = (project_id, uid)
+    now = time.monotonic()
+    if FIRESTORE_PROFILE_CACHE_SECONDS > 0:
+        with _firestore_profile_cache_lock:
+            cached = _firestore_profile_cache.get(cache_key)
+            if cached and now - cached[0] < FIRESTORE_PROFILE_CACHE_SECONDS:
+                return dict(cached[1])
+
     url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents/users/{uid}"
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
@@ -1253,7 +1269,11 @@ def _fetch_firestore_user(project_id: str, uid: str, token: str) -> dict[str, An
         raise HTTPException(status_code=502, detail="Could not load the authenticated user profile.") from exc
 
     fields = payload.get("fields", {})
-    return {key: _firestore_value(value) for key, value in fields.items()}
+    profile = {key: _firestore_value(value) for key, value in fields.items()}
+    if FIRESTORE_PROFILE_CACHE_SECONDS > 0:
+        with _firestore_profile_cache_lock:
+            _firestore_profile_cache[cache_key] = (time.monotonic(), profile)
+    return dict(profile)
 
 
 def _require_authenticated_user(authorization: str | None = Header(default=None)) -> AuthenticatedUser:

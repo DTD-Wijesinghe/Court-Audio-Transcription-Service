@@ -17,6 +17,7 @@ from .config import (
     TRANSCRIPTION_MAX_OUTPUT_TOKENS,
     TRANSCRIPTION_TOP_P,
     TRANSCRIPTION_QUALITY,
+    BATCH_JOB_POLL_INTERVAL_SECONDS,
 )
 from .gcs_utils import get_mime_type
 from .chunking import inspect_audio_uri, is_skipped_audio_uri
@@ -398,7 +399,7 @@ def submit_batch_job(input_gcs_uri: str, output_gcs_prefix: str, model_override:
 
 def wait_for_batch_job(job, client) -> bool:
     print("\n  ⏳ Waiting for Google to process all files...")
-    print("     (Checking every 30 seconds — this may take a while for long audio)\n")
+    print(f"     (Checking every {BATCH_JOB_POLL_INTERVAL_SECONDS} seconds — this may take a while for long audio)\n")
 
     start_time = time.time()
 
@@ -407,7 +408,7 @@ def wait_for_batch_job(job, client) -> bool:
         minutes = elapsed // 60
         seconds = elapsed % 60
         print(f"     [{minutes:02d}:{seconds:02d}] Status: {job.state.name} — still processing...")
-        time.sleep(30)
+        time.sleep(BATCH_JOB_POLL_INTERVAL_SECONDS)
 
         for attempt in range(5):
             try:
