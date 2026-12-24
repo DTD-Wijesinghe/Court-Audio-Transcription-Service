@@ -342,7 +342,7 @@ def submit_batch_job(input_gcs_uri: str, output_gcs_prefix: str, model_override:
         add_candidate(requested_model)
 
     # Fallback model: used when a configured default isn't supported by batches.
-    add_candidate(BATCH_FALLBACK_MODEL or "gemini-2.5-flash")
+    add_candidate(BATCH_FALLBACK_MODEL or "gemini-3.8-flash")
 
     job = None
     used_model: str | None = None

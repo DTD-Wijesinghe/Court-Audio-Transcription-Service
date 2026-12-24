@@ -10,7 +10,10 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 ENV_PATH = BASE_DIR / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-FLASH_MODEL = "gemini-3.6-flash"
+# Gemini 3.8 Flash is the production workhorse for audio understanding,
+# proceedings, and multilingual translation. Keep every model role aligned so
+# the batch fallback path cannot silently downgrade to an older model.
+FLASH_MODEL = "gemini-3.8-flash"
 
 
 def _csv_env(name: str, default: str) -> list[str]:
