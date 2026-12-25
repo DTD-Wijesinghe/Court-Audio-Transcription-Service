@@ -20,6 +20,7 @@ from .config import (
     TRANSCRIPTION_QUALITY,
     BATCH_JOB_POLL_INTERVAL_SECONDS,
     ONLINE_TRANSCRIPTION_MAX_WORKERS,
+    ONLINE_POST_PROCESS_MAX_WORKERS,
 )
 from .gcs_utils import get_mime_type
 from .chunking import inspect_audio_uri, is_skipped_audio_uri
@@ -223,6 +224,53 @@ def transcribe_audio_online(
             results[request_id] = text
             if usage:
                 results[f"{request_id}__usage"] = usage
+    return results
+
+
+def generate_text_requests_online(
+    requests: list[tuple[str, str]],
+    model_override: str | None = None,
+) -> dict[str, str]:
+    """Run proceeding/translation text requests concurrently."""
+    from google import genai
+    from google.genai import types
+
+    requested_model = (model_override or GEMINI_MODEL or BATCH_FALLBACK_MODEL).strip()
+
+    def one(item: tuple[str, str]) -> tuple[str, str]:
+        request_id, prompt = item
+        client = genai.Client(
+            vertexai=True,
+            project=PROJECT_ID,
+            location=LOCATION,
+            http_options=types.HttpOptions(api_version="v1beta1"),
+        )
+        response = client.models.generate_content(
+            model=requested_model,
+            contents=[types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=prompt)],
+            )],
+            config=types.GenerateContentConfig(
+                temperature=0.1,
+                max_output_tokens=65535,
+            ),
+        )
+        text = (getattr(response, "text", "") or "").strip()
+        if not text:
+            raise RuntimeError(f"Online text generation returned no text for {request_id}")
+        return request_id, text
+
+    if not requests:
+        return {}
+    worker_count = min(ONLINE_POST_PROCESS_MAX_WORKERS, len(requests))
+    print(f"[online] Generating {len(requests)} post-processing request(s) with {worker_count} worker(s)")
+    results: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="online-post-process") as executor:
+        futures = [executor.submit(one, item) for item in requests]
+        for future in as_completed(futures):
+            request_id, text = future.result()
+            results[request_id] = text
     return results
 
 

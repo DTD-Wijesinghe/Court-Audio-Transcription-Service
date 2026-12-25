@@ -38,6 +38,7 @@ from .batch_jobs import (
     build_transcript_audit_jsonl,
     build_transcript_repair_jsonl,
     build_transcription_jsonl,
+    generate_text_requests_online,
     is_frequency_penalty_validation_error,
     submit_batch_job,
     transcribe_audio_online,
@@ -91,6 +92,7 @@ from .config import (
     REPETITION_REPAIR_MIN_REMOVED,
     TRANSCRIPTION_QUALITY,
     TRANSCRIPTION_EXECUTION_MODE,
+    POST_PROCESS_EXECUTION_MODE,
 )
 from .gcs_utils import SUPPORTED_AUDIO_EXTENSIONS, download_and_parse_results, get_mime_type, upload_audio_file, upload_to_gcs
 from .output_utils import build_header, remove_repetition_loops, save_results_locally, transcript_text_to_srt, write_txt
@@ -129,6 +131,7 @@ from .temp_storage import (
 )
 from .security import InMemoryRateLimiter, request_client_key
 from .service_auth import ServiceClaims, ServiceTokenError, verify_service_token
+from .prompts import SUMMARY_PROMPT, TRANSLATION_PROMPT
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
@@ -2550,35 +2553,49 @@ def _process_post_processing_job(
                 message=f"Generating proceeding from verified transcript{chunk_label}",
             )
 
-            jsonl_name     = f"api_summary_{timestamp}_{job_id}.jsonl"
-            jsonl_local    = str(workspace / "batch" / jsonl_name)
-            jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-
-            if num_chunks == 1:
-                # short transcript — existing behaviour unchanged
-                build_text_jsonl(
-                    [source], {transcript_key: transcript_text},
-                    [], True, jsonl_local,
-                )
-            else:
-                # long transcript — one entry per chunk, all run in parallel
-                build_proceeding_chunks_jsonl(transcript_chunks, jsonl_local)
-
-            try:
-                jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
-            finally:
-                safe_unlink(jsonl_local)
-
             summary_prefix = f"gs://{OUTPUT_BUCKET}/batch_outputs/{timestamp}_{job_id}_summary/"
-            job, client = submit_batch_job(jsonl_gcs_uri, summary_prefix, model_override=FAST_MODEL)
-            success, job = wait_for_batch_job(job, client)
-            if not success:
-                raise RuntimeError("Proceeding generation failed.")
+            summary_results: dict[str, str] = {}
+            summary_usage = zero_usage
+            if POST_PROCESS_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+                try:
+                    online_requests = [
+                        (
+                            f"proceeding_chunk_{idx}" if num_chunks > 1 else f"0|{filename_stem}|summary",
+                            f"{SUMMARY_PROMPT.strip()}\n\n{chunk}",
+                        )
+                        for idx, chunk in enumerate(transcript_chunks)
+                    ]
+                    summary_results = generate_text_requests_online(online_requests, model_override=FAST_MODEL)
+                    _log_event(
+                        "Info", "Vertex AI", "Online proceeding generation completed",
+                        f"requests: {len(online_requests)}",
+                        job_id=job_id, case_number=metadata.get("caseNumber", ""),
+                        court=metadata.get("court", ""), uploaded_by=metadata.get("uploadedBy", ""),
+                    )
+                except Exception as online_exc:
+                    print(f"[online] Proceeding failed; falling back to Batch API: {online_exc}")
+                    summary_results = {}
 
-            summary_raw           = download_and_parse_results(summary_prefix)
-            summary_usage_entries = {k: v for k, v in summary_raw.items() if k.endswith("__usage")}
-            summary_usage         = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
-            summary_results       = {k: v for k, v in summary_raw.items() if not k.endswith("__usage")}
+            if not summary_results:
+                jsonl_name = f"api_summary_{timestamp}_{job_id}.jsonl"
+                jsonl_local = str(workspace / "batch" / jsonl_name)
+                jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
+                if num_chunks == 1:
+                    build_text_jsonl([source], {transcript_key: transcript_text}, [], True, jsonl_local)
+                else:
+                    build_proceeding_chunks_jsonl(transcript_chunks, jsonl_local)
+                try:
+                    jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
+                finally:
+                    safe_unlink(jsonl_local)
+                job, client = submit_batch_job(jsonl_gcs_uri, summary_prefix, model_override=FAST_MODEL)
+                success, job = wait_for_batch_job(job, client)
+                if not success:
+                    raise RuntimeError("Proceeding generation failed.")
+                summary_raw = download_and_parse_results(summary_prefix)
+                summary_usage_entries = {k: v for k, v in summary_raw.items() if k.endswith("__usage")}
+                summary_usage = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
+                summary_results = {k: v for k, v in summary_raw.items() if not k.endswith("__usage")}
 
             if num_chunks == 1:
                 # short transcript — original key lookup
@@ -2662,41 +2679,57 @@ def _process_post_processing_job(
                     message=f"Generating translations from proceeding{chunk_label}",
                 )
 
-                jsonl_name     = f"api_translations_{timestamp}_{job_id}.jsonl"
-                jsonl_local    = str(workspace / "batch" / jsonl_name)
-                jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-
-                if not any_chunked:
-                    # all languages fit in one chunk — existing behaviour unchanged
-                    translation_source_key = f"0|{filename_stem}|transcript"
-                    build_text_jsonl(
-                        [source],
-                        {translation_source_key: proceeding_text},
-                        translate_langs, False, jsonl_local,
-                    )
-                else:
-                    # per-language chunks — one entry per chunk per language
-                    build_translation_chunks_jsonl(lang_chunks, jsonl_local)
-
-                try:
-                    jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
-                finally:
-                    safe_unlink(jsonl_local)
-
                 translation_prefix = (
                     f"gs://{OUTPUT_BUCKET}/batch_outputs/"
                     f"{timestamp}_{job_id}_translations/"
                 )
-                job, client = submit_batch_job(
-                    jsonl_gcs_uri, translation_prefix, model_override=FAST_MODEL,
-                )
-                success, job = wait_for_batch_job(job, client)
-                if not success:
-                    raise RuntimeError("Translation job failed.")
+                translation_results: dict[str, str] = {}
+                if POST_PROCESS_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+                    try:
+                        online_requests: list[tuple[str, str]] = []
+                        for lang in translate_langs:
+                            for idx, chunk in enumerate(lang_chunks[lang]):
+                                request_id = (
+                                    f"0|{filename_stem}|translate_{lang}"
+                                    if not any_chunked
+                                    else f"translation_chunk_{idx}_{lang}"
+                                )
+                                online_requests.append(
+                                    (request_id, f"{TRANSLATION_PROMPT[lang].strip()}\n\n{chunk}")
+                                )
+                        translation_results = generate_text_requests_online(
+                            online_requests, model_override=FAST_MODEL,
+                        )
+                        _log_event(
+                            "Info", "Vertex AI", "Online translation generation completed",
+                            f"requests: {len(online_requests)}",
+                            job_id=job_id, case_number=metadata.get("caseNumber", ""),
+                            court=metadata.get("court", ""), uploaded_by=metadata.get("uploadedBy", ""),
+                        )
+                    except Exception as online_exc:
+                        print(f"[online] Translation failed; falling back to Batch API: {online_exc}")
+                        translation_results = {}
 
-                translation_raw           = download_and_parse_results(translation_prefix)
-                translation_usage_entries = {k: v for k, v in translation_raw.items() if k.endswith("__usage")}
-                translation_results       = {k: v for k, v in translation_raw.items() if not k.endswith("__usage")}
+                if not translation_results:
+                    jsonl_name = f"api_translations_{timestamp}_{job_id}.jsonl"
+                    jsonl_local = str(workspace / "batch" / jsonl_name)
+                    jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
+                    if not any_chunked:
+                        translation_source_key = f"0|{filename_stem}|transcript"
+                        build_text_jsonl([source], {translation_source_key: proceeding_text}, translate_langs, False, jsonl_local)
+                    else:
+                        build_translation_chunks_jsonl(lang_chunks, jsonl_local)
+                    try:
+                        jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
+                    finally:
+                        safe_unlink(jsonl_local)
+                    job, client = submit_batch_job(jsonl_gcs_uri, translation_prefix, model_override=FAST_MODEL)
+                    success, job = wait_for_batch_job(job, client)
+                    if not success:
+                        raise RuntimeError("Translation job failed.")
+                    translation_raw = download_and_parse_results(translation_prefix)
+                    translation_usage_entries = {k: v for k, v in translation_raw.items() if k.endswith("__usage")}
+                    translation_results = {k: v for k, v in translation_raw.items() if not k.endswith("__usage")}
 
                 if not any_chunked:
                     # short — original key lookup, unchanged
