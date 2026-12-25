@@ -640,13 +640,16 @@ export default function Upload() {
 
     void refresh()                    
 
-    const refreshDelay = postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status) ? 5000 : 30000
+    // Keep the Court Files list live while either the initial transcription or
+    // the verified outputs are running.  A long interval here made users
+    // believe that a browser refresh was required to see new results.
+    const refreshDelay = (activeUploadJob || (postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status))) ? 2500 : 30000
     const timer = setInterval(refresh, refreshDelay)
     return () => {
       cancelled = true
       clearInterval(timer)
     }
-  }, [activeTab, fileDatesLoaded, filesDate, postProcessJob?.id, postProcessJob?.status])
+  }, [activeTab, fileDatesLoaded, filesDate, activeUploadJob?.id, activeUploadJob?.status, postProcessJob?.id, postProcessJob?.status])
 
   useEffect(() => {
     if (!selectedTranscript || selectedTranscript.contentLoaded) return
@@ -668,6 +671,71 @@ export default function Upload() {
     void loadTranscriptDetail()
     return () => { cancelled = true }
   }, [selectedTranscript?.id, selectedTranscript?.contentLoaded])
+
+  // Poll the upload/transcription job independently from the upload form.
+  // This keeps the UI responsive after the user starts an upload and also
+  // makes the newly generated transcript available without a page refresh.
+  useEffect(() => {
+    if (!activeUploadJob) return
+
+    const activeJobId = activeUploadJob.id
+    const initialStatus = activeUploadJob.status
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    async function pollUploadJob() {
+      let nextStatus: UploadJob['status'] | null = null
+      try {
+        const job = await getUploadJob(activeJobId)
+        if (cancelled) return
+
+        nextStatus = job.status
+        setUploadJob(job)
+
+        const transcriptId = job.transcript?.id
+        if (transcriptId && (job.status === 'completed' || job.status === 'saving' || job.status === 'post_processing')) {
+          try {
+            const detail = await getTranscript(transcriptId)
+            if (!cancelled) {
+              setTranscripts(items => {
+                const exists = items.some(item => item.id === detail.id)
+                return exists ? items.map(item => item.id === detail.id ? detail : item) : [detail, ...items]
+              })
+              setSelectedTranscriptId(detail.id)
+            }
+          } catch {
+            // The job can finish just before its files become readable. The
+            // next poll retries the detail request.
+          }
+        }
+
+        if (job.status === 'completed') {
+          setProgress(100)
+          setFilesDate(job.hearingDate ?? filesDate)
+          setActiveTab('files')
+          showToast('Transcript is ready')
+        }
+
+        if (job.status === 'failed') {
+          setUploadError(jobErrorMessage(job, 'Transcription failed.'))
+          showToast('Transcription failed', 'error')
+        }
+      } catch {
+        // Keep polling through transient network errors; the job remains on
+        // the server and the next request will recover the current status.
+      } finally {
+        if (!cancelled && (!nextStatus || !TERMINAL_JOB_STATUSES.has(nextStatus))) {
+          timer = setTimeout(pollUploadJob, uploadPollDelay(nextStatus ?? initialStatus))
+        }
+      }
+    }
+
+    pollUploadJob()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [activeUploadJob?.id])
 
   // Effect 1 — full reset only when transcript ID changes (switching files)
   useEffect(() => {
