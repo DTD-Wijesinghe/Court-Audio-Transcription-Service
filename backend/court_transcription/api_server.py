@@ -2684,6 +2684,11 @@ def _process_post_processing_job(
                     f"{timestamp}_{job_id}_translations/"
                 )
                 translation_results: dict[str, str] = {}
+                # Online generation does not return batch usage entries, but
+                # The common aggregation path below still reads this mapping.
+                # Keep it initialized so successful online translations do not
+                # fail after generation with an UnboundLocalError.
+                translation_usage_entries: dict[str, dict] = {}
                 if POST_PROCESS_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
                     try:
                         online_requests: list[tuple[str, str]] = []
