@@ -93,11 +93,16 @@ from .config import (
 from .gcs_utils import SUPPORTED_AUDIO_EXTENSIONS, download_and_parse_results, get_mime_type, upload_audio_file, upload_to_gcs
 from .output_utils import build_header, remove_repetition_loops, save_results_locally, transcript_text_to_srt, write_txt
 from .s3_utils import (
+    copy_s3_object,
+    delete_s3_object,
+    download_s3_object_to_file,
     get_s3_object_bytes,
     get_s3_object_text,
+    head_s3_object,
     key_from_storage_uri,
     list_s3_directory_entries,
     list_s3_prefix_objects,
+    presign_s3_put_url,
     stream_s3_object_range,
     upload_bytes,
     upload_file_to_s3,
@@ -487,6 +492,31 @@ class EditedTranscriptRequest(BaseModel):
 class PostProcessRequest(BaseModel):
     translation_languages: list[str] = Field(default_factory=list, max_length=3)
     include_summary: bool = False
+
+
+class DirectUploadFileRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=MAX_FILENAME_LENGTH)
+    size: int = Field(..., ge=1, le=MAX_UPLOAD_BYTES)
+    content_type: str = Field(default="application/octet-stream", max_length=120)
+
+
+class DirectUploadInitiateRequest(BaseModel):
+    files: list[DirectUploadFileRequest] = Field(..., min_length=1, max_length=MAX_UPLOAD_FILES)
+    case_number: str = Field(default="", max_length=128)
+    hearing_date: str = Field(default="")
+
+
+class DirectUploadCompleteFileRequest(BaseModel):
+    object_key: str = Field(..., min_length=1, max_length=512)
+    filename: str = Field(..., min_length=1, max_length=MAX_FILENAME_LENGTH)
+    size: int = Field(..., ge=1, le=MAX_UPLOAD_BYTES)
+
+
+class DirectUploadCompleteRequest(BaseModel):
+    upload_id: str = Field(..., min_length=1, max_length=64)
+    files: list[DirectUploadCompleteFileRequest] = Field(..., min_length=1, max_length=MAX_UPLOAD_FILES)
+    case_number: str = Field(default="", max_length=128)
+    hearing_date: str = Field(default="")
 
 
 VALID_JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -1983,6 +2013,7 @@ def _process_upload_job(
     stored_audio_names: list[str],
     translate_langs: list[str],
     include_summary: bool,
+    preuploaded_s3_uris: list[str] | None = None,
 ) -> None:
     """
     Phase 1 only: save original audio to S3, prepare chunks in GCS,
@@ -2042,7 +2073,13 @@ def _process_upload_job(
                     activeFile=stored_audio_name,
                 )
                 s3_start = time.time()
-                s3_audio_uris.append(upload_file_to_s3(S3_BUCKET, audio_key, local_path, region=AWS_REGION))
+                if preuploaded_s3_uris and file_index <= len(preuploaded_s3_uris):
+                    # Direct browser uploads are already in their permanent S3
+                    # location. Avoid downloading and uploading the same bytes
+                    # through EC2 a second time.
+                    s3_audio_uris.append(preuploaded_s3_uris[file_index - 1])
+                else:
+                    s3_audio_uris.append(upload_file_to_s3(S3_BUCKET, audio_key, local_path, region=AWS_REGION))
                 _set_job(
                     job_id,
                     status="uploaded_to_s3",
@@ -3486,6 +3523,146 @@ def s3_presign(item_id: str, name: str, current_user: AuthenticatedUser = Depend
     encoded_name = urllib.parse.quote(name, safe="")
     return {"url": f"/api/transcripts/{encoded_item}/file?name={encoded_name}"}
 
+
+def _process_direct_upload_job(
+    job_id: str,
+    object_keys: list[str],
+    permanent_uris: list[str],
+    stored_audio_names: list[str],
+    *,
+    case_number: str,
+    case_folder: str,
+    hearing_date: str,
+    court: str,
+    court_slug: str,
+    uploaded_by: str,
+    uploader_uid: str,
+) -> None:
+    """Download direct-to-S3 objects once, then use the normal processing path."""
+    workspace = create_job_workspace(job_id)
+    local_paths: list[str] = []
+    handed_to_processor = False
+    try:
+        original_dir = workspace / "original"
+        for object_key, stored_name in zip(object_keys, stored_audio_names):
+            local_path = original_dir / stored_name
+            _set_job(job_id, status="preparing_audio", message=f"Preparing {stored_name}", activeFile=stored_name)
+            download_s3_object_to_file(S3_BUCKET, object_key, local_path, region=AWS_REGION)
+            local_paths.append(str(local_path))
+
+        _process_upload_job(
+            job_id,
+            local_paths,
+            str(workspace),
+            case_number=case_number,
+            case_folder=case_folder,
+            hearing_date=hearing_date,
+            court=court,
+            court_slug=court_slug,
+            uploaded_by=uploaded_by,
+            uploader_uid=uploader_uid,
+            stored_audio_names=stored_audio_names,
+            translate_langs=[],
+            include_summary=False,
+            preuploaded_s3_uris=permanent_uris,
+        )
+        handed_to_processor = True
+    except Exception as exc:
+        public_error = classify_exception(exc)
+        _set_job(job_id, status="failed", message=public_error.message, errorCode=public_error.code, error={
+            "code": public_error.code,
+            "message": public_error.message,
+            "category": public_error.category,
+            "retryable": public_error.retryable,
+        })
+    finally:
+        if not handed_to_processor:
+            try:
+                cleanup_job_workspace(workspace)
+            except Exception:
+                pass
+
+
+@app.post("/api/uploads/initiate")
+def initiate_direct_upload(
+    payload: DirectUploadInitiateRequest,
+    current_user: AuthenticatedUser = Depends(_require_scope("write:transcriptions")),
+) -> dict[str, Any]:
+    """Return short-lived S3 PUT URLs so the browser bypasses EC2 for large files."""
+    hearing_date = _validate_date(payload.hearing_date)
+    case_folder = _sanitize_case_number(payload.case_number.strip())
+    upload_id = uuid.uuid4().hex
+    total_bytes = sum(file.size for file in payload.files)
+    if total_bytes > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Total files too large. Maximum is 2 GB.")
+
+    items: list[dict[str, Any]] = []
+    for index, file in enumerate(payload.files, start=1):
+        original_name = _safe_filename(file.filename, f"audio_{index}")
+        if not _is_audio_filename(original_name):
+            raise HTTPException(status_code=400, detail=f"Unsupported audio type: {Path(original_name).suffix or 'unknown'}")
+        content_type = (file.content_type or get_mime_type(original_name) or "application/octet-stream").split(";", 1)[0]
+        object_key = f"uploads/direct/{current_user.court_slug}/{upload_id}/{original_name}"
+        try:
+            url = presign_s3_put_url(S3_BUCKET, object_key, content_type=content_type, expires=900, region=AWS_REGION)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Direct upload is unavailable: {exc}") from exc
+        items.append({"filename": original_name, "objectKey": object_key, "uploadUrl": url, "contentType": content_type, "size": file.size})
+
+    return {"uploadId": upload_id, "expiresIn": 900, "files": items, "caseNumber": payload.case_number.strip(), "hearingDate": hearing_date, "caseFolder": case_folder}
+
+
+@app.post("/api/uploads/complete")
+def complete_direct_upload(
+    payload: DirectUploadCompleteRequest,
+    current_user: AuthenticatedUser = Depends(_require_scope("write:transcriptions")),
+) -> dict[str, Any]:
+    """Validate direct uploads, move them into permanent storage, and queue processing."""
+    hearing_date = _validate_date(payload.hearing_date)
+    case_number = payload.case_number.strip()
+    case_folder = _sanitize_case_number(case_number)
+    upload_prefix = f"uploads/direct/{current_user.court_slug}/{payload.upload_id}/"
+    if not VALID_JOB_ID.fullmatch(payload.upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload id.")
+
+    timestamp = _now_colombo().strftime("%H-%M-%S")
+    object_keys: list[str] = []
+    permanent_uris: list[str] = []
+    stored_names: list[str] = []
+    try:
+        for index, item in enumerate(payload.files, start=1):
+            if not item.object_key.startswith(upload_prefix) or ".." in item.object_key:
+                raise HTTPException(status_code=403, detail="Uploaded object is outside the authorized upload area.")
+            name = _safe_filename(item.filename, f"audio_{index}")
+            if not _is_audio_filename(name):
+                raise HTTPException(status_code=400, detail=f"Unsupported audio type: {Path(name).suffix or 'unknown'}")
+            head = head_s3_object(S3_BUCKET, item.object_key, region=AWS_REGION)
+            actual_size = int(head.get("ContentLength") or 0)
+            if actual_size <= 0 or actual_size != item.size:
+                raise HTTPException(status_code=400, detail=f"Uploaded file size does not match: {name}")
+            suffix = f"_{index}" if len(payload.files) > 1 else ""
+            stored_name = f"{current_user.court_slug}_{case_folder}_{hearing_date}_{timestamp}{suffix}{Path(name).suffix.lower()}"
+            permanent_key = f"{_storage_prefix(current_user.court_slug, hearing_date, case_folder)}/{stored_name}"
+            permanent_uri = copy_s3_object(S3_BUCKET, item.object_key, permanent_key, region=AWS_REGION)
+            delete_s3_object(S3_BUCKET, item.object_key, region=AWS_REGION)
+            object_keys.append(permanent_key)
+            permanent_uris.append(permanent_uri)
+            stored_names.append(stored_name)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Could not finalize direct upload: {exc}") from exc
+
+    job_id = uuid.uuid4().hex
+    _set_job(job_id, id=job_id, status="uploaded_to_s3", message=f"{len(stored_names)} audio file(s) uploaded; background processing started", created_at=_now_colombo().isoformat(timespec="seconds"), fileName=stored_names[0], fileNames=stored_names, fileSize=sum(item.size for item in payload.files), hearingDate=hearing_date, caseNumber=case_number, court=current_user.court, courtSlug=current_user.court_slug, uploaderUid=current_user.uid)
+    threading.Thread(
+        target=_process_direct_upload_job,
+        args=(job_id, object_keys, permanent_uris, stored_names),
+        kwargs={"case_number": case_number, "case_folder": case_folder, "hearing_date": hearing_date, "court": current_user.court, "court_slug": current_user.court_slug, "uploaded_by": current_user.display_name or current_user.username or current_user.email, "uploader_uid": current_user.uid},
+        daemon=True,
+    ).start()
+    return _get_job(job_id)
+
 @app.post("/api/uploads")
 async def upload_audio(
     request: Request,
@@ -3651,6 +3828,8 @@ v1_router = APIRouter(prefix="/api/v1", tags=["v1"])
 v1_router.add_api_route("/health", health, methods=["GET"], tags=["System"], summary="Health check")
 v1_router.add_api_route("/openapi.json", get_v1_openapi, methods=["GET"], tags=["System"], summary="OpenAPI 3.1 schema", include_in_schema=False)
 v1_router.add_api_route("/uploads", upload_audio, methods=["POST"], tags=["Audio Upload"], summary="Upload audio file(s) and start a transcription job")
+v1_router.add_api_route("/uploads/initiate", initiate_direct_upload, methods=["POST"], tags=["Audio Upload"], summary="Create direct-to-S3 upload URLs")
+v1_router.add_api_route("/uploads/complete", complete_direct_upload, methods=["POST"], tags=["Audio Upload"], summary="Complete direct-to-S3 upload and start transcription")
 v1_router.add_api_route("/jobs/{job_id}", get_upload_job, methods=["GET"], tags=["Jobs"], summary="Get transcription job status")
 v1_router.add_api_route("/transcript-dates", transcript_dates, methods=["GET"], tags=["Transcripts"], summary="List dates that have transcripts")
 v1_router.add_api_route("/transcripts", list_transcripts, methods=["GET"], tags=["Transcripts"], summary="List transcripts for a given date")

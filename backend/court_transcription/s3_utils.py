@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+from pathlib import Path
 from functools import lru_cache
 from typing import Iterator, Optional
 
@@ -49,6 +50,71 @@ def upload_file_to_s3(bucket: str, key: str, local_path: str, region: str | None
         ExtraArgs={"ContentType": content_type, "ServerSideEncryption": S3_SERVER_SIDE_ENCRYPTION},
     )
     return _storage_uri(bucket_name, object_key)
+
+
+def presign_s3_put_url(
+    bucket: str,
+    key: str,
+    *,
+    content_type: str = "application/octet-stream",
+    expires: int = 900,
+    region: str | None = None,
+) -> str:
+    """Create a short-lived browser upload URL without exposing AWS keys."""
+    bucket_name = _require_bucket(bucket)
+    object_key = _object_key(key)
+    return _s3_client(region).generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": bucket_name,
+            "Key": object_key,
+            "ContentType": content_type or "application/octet-stream",
+            "ServerSideEncryption": S3_SERVER_SIDE_ENCRYPTION,
+        },
+        ExpiresIn=expires,
+        HttpMethod="PUT",
+    )
+
+
+def copy_s3_object(bucket: str, source_key: str, destination_key: str, region: str | None = None) -> str:
+    """Copy an uploaded object inside S3 without routing its bytes through EC2."""
+    bucket_name = _require_bucket(bucket)
+    destination = _object_key(destination_key)
+    _s3_client(region).copy_object(
+        Bucket=bucket_name,
+        Key=destination,
+        CopySource={"Bucket": bucket_name, "Key": _object_key(source_key)},
+        ServerSideEncryption=S3_SERVER_SIDE_ENCRYPTION,
+    )
+    return _storage_uri(bucket_name, destination)
+
+
+def delete_s3_object(bucket: str, key: str, region: str | None = None) -> None:
+    _s3_client(region).delete_object(Bucket=_require_bucket(bucket), Key=_object_key(key))
+
+
+def head_s3_object(bucket: str, key: str, region: str | None = None) -> dict[str, object]:
+    return dict(_s3_client(region).head_object(Bucket=_require_bucket(bucket), Key=_object_key(key)))
+
+
+def download_s3_object_to_file(bucket: str, key: str, local_path: str | Path, region: str | None = None) -> int:
+    """Stream an S3 object to disk and return its byte count."""
+    response = _s3_client(region).get_object(Bucket=_require_bucket(bucket), Key=_object_key(key))
+    body = response["Body"]
+    target = Path(local_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    try:
+        with target.open("wb") as output:
+            while True:
+                chunk = body.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                total += len(chunk)
+    finally:
+        body.close()
+    return total
 
 
 def upload_text(

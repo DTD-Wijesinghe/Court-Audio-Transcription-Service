@@ -79,6 +79,12 @@ interface UploadAudioParams {
   hearingDate: string
 }
 
+interface DirectUploadInitResponse {
+  uploadId: string
+  expiresIn: number
+  files: Array<{ filename: string; objectKey: string; uploadUrl: string; contentType: string; size: number }>
+}
+
 const API_BASE = (import.meta.env.VITE_API_URL ?? '/api').replace(/\/$/, '')
 
 function endpoint(path: string) {
@@ -168,6 +174,55 @@ export async function listTranscriptDates(): Promise<TranscriptDates> {
 }
 
 export async function uploadAudio(params: UploadAudioParams): Promise<UploadJob> {
+  // Large files bypass the EC2 request body and go directly to S3. If the
+  // deployment has not enabled S3 CORS yet, retain the existing API upload as
+  // a compatibility fallback.
+  try {
+    const init = await apiFetch<DirectUploadInitResponse>('/uploads/initiate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        case_number: params.caseNumber,
+        hearing_date: params.hearingDate,
+        files: params.files.map(file => ({
+          filename: file.name,
+          size: file.size,
+          content_type: file.type || 'application/octet-stream',
+        })),
+      }),
+    })
+
+    if (init.files.length !== params.files.length) throw new Error('Direct upload file count mismatch.')
+    await Promise.all(init.files.map(async (item, index) => {
+      const response = await fetch(item.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': item.contentType,
+          'x-amz-server-side-encryption': 'AES256',
+        },
+        body: params.files[index],
+      })
+      if (!response.ok) throw new Error(`Direct S3 upload failed for ${item.filename}.`)
+    }))
+
+    return apiFetch<UploadJob>('/uploads/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        upload_id: init.uploadId,
+        case_number: params.caseNumber,
+        hearing_date: params.hearingDate,
+        files: init.files.map(item => ({
+          object_key: item.objectKey,
+          filename: item.filename,
+          size: item.size,
+        })),
+      }),
+    })
+  } catch (directError) {
+    console.warn('Direct S3 upload unavailable; using the compatibility upload path.', directError)
+  }
+
   const form = new FormData()
   for (const file of params.files) {
     form.append('files', file)
