@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -505,7 +506,9 @@ def upload_audio_file(
     upload_base = p.stem.replace(" ", "_")
 
     if chunk_audio:
-        enhance_audio = True
+        # Chunking requires a seekable FLAC representation, but enhancement is
+        # intentionally independent. Enhancement is expensive and should only
+        # be enabled for noisy recordings or when explicitly configured.
         convert_to_flac = True
 
     if not convert_to_flac and not enhance_audio:
@@ -565,28 +568,33 @@ def upload_audio_file(
             if not chunks:
                 raise RuntimeError("No audio chunks were created.")
 
-            uploaded: list[str] = []
             total = len(chunks)
             chunk_folder = f"{prefix}/{ts}_{upload_base}"
-            for index, chunk in enumerate(chunks, start=1):
+            def upload_one(item: tuple[int, LocalAudioChunk]) -> tuple[int, str]:
+                index, chunk = item
                 chunk_name = f"chunk_{index:03d}_of_{total:03d}_{chunk.start_seconds:06d}-{chunk.end_seconds:06d}.flac"
                 blob_name = f"{chunk_folder}/{chunk_name}"
                 try:
                     should_skip, speech_seconds = _should_skip_low_speech_chunk(chunk)
                     if should_skip:
-                        print(
-                            f"  Skipping chunk {index}/{total}: no clear speech detected "
-                            f"({speech_seconds:.1f}s speech): {chunk_name}"
-                        )
-                        uploaded.append(f"{SKIPPED_AUDIO_SCHEME}{bucket_name}/{blob_name}")
-                    else:
-                        if progress_callback:
-                            progress_callback("uploading_chunks_to_gcs", f"Uploading chunk {index}/{total} to Google Cloud")
-                        print(f"  Uploading chunk {index}/{total}: {chunk_name}")
-                        uploaded.append(upload_to_gcs(chunk.path, bucket_name, blob_name))
+                        print(f"  Skipping chunk {index}/{total}: no clear speech detected ({speech_seconds:.1f}s speech): {chunk_name}")
+                        return index, f"{SKIPPED_AUDIO_SCHEME}{bucket_name}/{blob_name}"
+                    if progress_callback:
+                        progress_callback("uploading_chunks_to_gcs", f"Uploading chunk {index}/{total} to Google Cloud")
+                    return index, upload_to_gcs(chunk.path, bucket_name, blob_name)
                 finally:
-                    # A chunk is no longer needed locally once uploaded or deliberately skipped.
                     Path(chunk.path).unlink(missing_ok=True)
+
+            # GCS uploads were previously serial, so a 29-minute recording had
+            # to wait for every chunk in turn. Upload with bounded concurrency.
+            worker_count = min(8, max(1, total))
+            uploaded_by_index: dict[int, str] = {}
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="gcs-upload") as executor:
+                futures = [executor.submit(upload_one, (index, chunk)) for index, chunk in enumerate(chunks, start=1)]
+                for future in as_completed(futures):
+                    index, uri = future.result()
+                    uploaded_by_index[index] = uri
+            uploaded = [uploaded_by_index[index] for index in range(1, total + 1)]
             try:
                 chunk_dir.rmdir()
             except OSError:

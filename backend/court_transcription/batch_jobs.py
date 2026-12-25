@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from google.genai.types import CreateBatchJobConfig, HttpOptions, JobState
 
@@ -18,6 +19,7 @@ from .config import (
     TRANSCRIPTION_TOP_P,
     TRANSCRIPTION_QUALITY,
     BATCH_JOB_POLL_INTERVAL_SECONDS,
+    ONLINE_TRANSCRIPTION_MAX_WORKERS,
 )
 from .gcs_utils import get_mime_type
 from .chunking import inspect_audio_uri, is_skipped_audio_uri
@@ -150,6 +152,78 @@ def build_transcription_jsonl(
 
     print(f"  OK Transcription batch input created: {jsonl_local_path}")
     return entries_written
+
+
+def transcribe_audio_online(
+    audio_uris: list[str],
+    quality: str | None = None,
+    model_override: str | None = None,
+) -> dict[str, str]:
+    """Transcribe chunks concurrently with the online Gemini API.
+
+    The Batch API is cost-efficient but can spend several minutes in a queue.
+    Interactive uploads use this bounded parallel path instead; the caller can
+    fall back to Batch if the online request is unavailable.
+    """
+    from google import genai
+    from google.genai import types
+
+    quality = (quality or TRANSCRIPTION_QUALITY or "fast").strip().lower()
+    requested_model = (model_override or GEMINI_MODEL or BATCH_FALLBACK_MODEL).strip()
+    prompt_base = build_transcription_prompt(SPEAKER_ID_MODE, quality, chunked=True).strip()
+
+    def one(index_uri: tuple[int, str]) -> tuple[str, str, dict]:
+        index, uri = index_uri
+        item = inspect_audio_uri(uri, index)
+        request_id = item.transcript_id
+        mime = get_mime_type(uri)
+        client = genai.Client(
+            vertexai=True,
+            project=PROJECT_ID,
+            location=LOCATION,
+            http_options=types.HttpOptions(api_version="v1beta1"),
+        )
+        response = client.models.generate_content(
+            model=requested_model,
+            contents=[types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_uri(file_uri=uri, mime_type=mime),
+                    types.Part.from_text(text=prompt_base),
+                ],
+            )],
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                top_p=TRANSCRIPTION_TOP_P,
+                max_output_tokens=TRANSCRIPTION_MAX_OUTPUT_TOKENS,
+            ),
+        )
+        text = (getattr(response, "text", "") or "").strip()
+        if not text:
+            raise RuntimeError(f"Online transcription returned no text for {request_id}")
+        usage_obj = getattr(response, "usage_metadata", None)
+        usage = {}
+        if usage_obj is not None:
+            if hasattr(usage_obj, "model_dump"):
+                usage = usage_obj.model_dump(exclude_none=True)
+            elif hasattr(usage_obj, "to_dict"):
+                usage = usage_obj.to_dict()
+        return request_id, text, usage
+
+    results: dict[str, str] = {}
+    indexed_uris = [(index, uri) for index, uri in enumerate(audio_uris) if not is_skipped_audio_uri(uri)]
+    if not indexed_uris:
+        return results
+    worker_count = min(ONLINE_TRANSCRIPTION_MAX_WORKERS, len(indexed_uris))
+    print(f"[online] Transcribing {len(indexed_uris)} audio chunk(s) with {worker_count} worker(s)")
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="online-transcription") as executor:
+        futures = [executor.submit(one, item) for item in indexed_uris]
+        for future in as_completed(futures):
+            request_id, text, usage = future.result()
+            results[request_id] = text
+            if usage:
+                results[f"{request_id}__usage"] = usage
+    return results
 
 
 def build_transcript_audit_jsonl(

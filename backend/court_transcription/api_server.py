@@ -40,6 +40,7 @@ from .batch_jobs import (
     build_transcription_jsonl,
     is_frequency_penalty_validation_error,
     submit_batch_job,
+    transcribe_audio_online,
     wait_for_batch_job,
 )
 from .chunking import (
@@ -89,6 +90,7 @@ from .config import (
     S3_NAMESPACE,
     REPETITION_REPAIR_MIN_REMOVED,
     TRANSCRIPTION_QUALITY,
+    TRANSCRIPTION_EXECUTION_MODE,
 )
 from .gcs_utils import SUPPORTED_AUDIO_EXTENSIONS, download_and_parse_results, get_mime_type, upload_audio_file, upload_to_gcs
 from .output_utils import build_header, remove_repetition_loops, save_results_locally, transcript_text_to_srt, write_txt
@@ -2166,14 +2168,87 @@ def _process_upload_job(
         if chunk_count:
             print(f"[upload] Prepared {chunk_count} chunk(s) from {chunk_group_count} source file(s)")
 
-        # 3. Build + submit Vertex AI batch job
+        # 3. Prefer low-latency online transcription. Batch remains a safe
+        # fallback when online generation is unavailable or quota-limited.
         _set_job(job_id, status="submitted_to_vertex", message="Submitting transcription request to Vertex AI")
         timestamp = _now_colombo().strftime("%Y%m%d_%H%M%S")
+        transcription_quality = _selected_transcription_quality()
+        transcription_model = _selected_transcription_model()
+
+        common_job_data = dict(
+            gcsUri=gcs_uri,
+            audioUris=audio_uris,
+            chunkGroupCount=chunk_group_count,
+            audioChunkCount=chunk_count,
+            audioDurationSeconds=total_audio_duration_seconds,
+            s3AudioUri=s3_audio_uris[0] if s3_audio_uris else "",
+            s3AudioUris=s3_audio_uris,
+            caseNumber=case_number,
+            caseFolder=case_folder,
+            hearingDate=hearing_date,
+            court=court,
+            courtSlug=court_slug,
+            uploadedBy=uploaded_by,
+            uploaderUid=uploader_uid,
+            storedAudioName=stored_audio_names[0],
+            storedAudioNames=stored_audio_names,
+            transcriptionQuality=transcription_quality,
+            transcriptionModel=transcription_model,
+            timestamp=timestamp,
+        )
+
+        if TRANSCRIPTION_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+            try:
+                online_results = transcribe_audio_online(
+                    audio_uris,
+                    quality=transcription_quality,
+                    model_override=transcription_model,
+                )
+                if online_results:
+                    online_prefix = f"gs://{OUTPUT_BUCKET}/online_outputs/{timestamp}_{job_id}_transcription/"
+                    online_jsonl = Path(workspace) / "batch" / f"online_transcription_{job_id}.jsonl"
+                    with online_jsonl.open("w", encoding="utf-8") as output_file:
+                        for request_id, text in online_results.items():
+                            if request_id.endswith("__usage"):
+                                continue
+                            output_file.write(json.dumps({
+                                "id": request_id,
+                                "status": "OK",
+                                "response": {"candidates": [{"content": {"parts": [{"text": text}]}}]},
+                            }, ensure_ascii=False) + "\n")
+                    online_blob = f"online_outputs/{timestamp}_{job_id}_transcription/results.jsonl"
+                    upload_to_gcs(str(online_jsonl), OUTPUT_BUCKET, online_blob)
+                    online_jsonl.unlink(missing_ok=True)
+                    common_job_data["outputGcsPrefix"] = online_prefix
+                    _set_job(
+                        job_id,
+                        status="processing",
+                        message="Online transcription completed; finalizing transcript",
+                        **common_job_data,
+                    )
+                    _log_event(
+                        "Info", "Vertex AI",
+                        f"Online transcription completed - {chunk_count} chunk(s)",
+                        f"model: {transcription_model} · mode: {TRANSCRIPTION_EXECUTION_MODE}",
+                        job_id=job_id, case_number=case_number,
+                        court=court, uploaded_by=uploaded_by,
+                    )
+                    _finalize_vertex_job(job_id, _get_job(job_id))
+                    return
+            except Exception as online_exc:
+                print(f"[online] Transcription failed; falling back to Batch API: {online_exc}")
+                _log_event(
+                    "Warning", "Vertex AI",
+                    "Online transcription unavailable; using Batch fallback",
+                    str(online_exc)[:200],
+                    job_id=job_id, case_number=case_number,
+                    court=court, uploaded_by=uploaded_by,
+                )
+
+        # Batch fallback path.
         jsonl_name = f"api_transcription_{timestamp}_{job_id}.jsonl"
         jsonl_local = str(Path(workspace) / "batch" / jsonl_name)
         jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-        transcription_quality = _selected_transcription_quality()
-        transcription_model = _selected_transcription_model()
 
         transcription_entries = build_transcription_jsonl(audio_uris, jsonl_local, quality=transcription_quality)
         if not transcription_entries:
@@ -2244,27 +2319,9 @@ def _process_upload_job(
             job_id,
             status="processing",               # poller watches for this status
             message="Vertex AI is transcribing in the background",
-            gcsUri=gcs_uri,
-            audioUris=audio_uris,
-            chunkGroupCount=chunk_group_count,
-            audioChunkCount=chunk_count,
-            audioDurationSeconds=total_audio_duration_seconds,
-            s3AudioUri=s3_audio_uris[0] if s3_audio_uris else "",
-            s3AudioUris=s3_audio_uris,
             vertexJobName=vertex_job.name,     # durable Vertex AI job identifier
             outputGcsPrefix=output_gcs_prefix,
-            caseNumber=case_number,
-            caseFolder=case_folder,
-            hearingDate=hearing_date,
-            court=court,
-            courtSlug=court_slug,
-            uploadedBy=uploaded_by,
-            uploaderUid=uploader_uid,
-            storedAudioName=stored_audio_names[0],
-            storedAudioNames=stored_audio_names,
-            transcriptionQuality=transcription_quality,
-            transcriptionModel=transcription_model,
-            timestamp=timestamp,
+            **common_job_data,
         )
 
     except Exception as exc:

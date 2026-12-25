@@ -52,6 +52,10 @@ FLAC_COMPRESSION_LEVEL = int(os.getenv("FLAC_COMPRESSION_LEVEL", "5"))  # 0-12
 ENHANCE_AUDIO_ON_UPLOAD = os.getenv("ENHANCE_AUDIO_ON_UPLOAD", "true").strip().lower() in ("1", "true", "yes", "y")
 CHUNK_AUDIO_ON_UPLOAD = os.getenv("CHUNK_AUDIO_ON_UPLOAD", "true").strip().lower() in ("1", "true", "yes", "y")
 AUDIO_CHUNK_SECONDS = int(os.getenv("AUDIO_CHUNK_SECONDS", "300"))  # 5 minutes
+# Online generation is lower-latency for interactive uploads. Batch remains the
+# automatic fallback for quota, model, or transient online API failures.
+TRANSCRIPTION_EXECUTION_MODE = os.getenv("TRANSCRIPTION_EXECUTION_MODE", "online").strip().lower()
+ONLINE_TRANSCRIPTION_MAX_WORKERS = max(1, int(os.getenv("ONLINE_TRANSCRIPTION_MAX_WORKERS", "6")))
 MIN_TRAILING_CHUNK_SECONDS = float(os.getenv("MIN_TRAILING_CHUNK_SECONDS", "1.0"))
 SKIP_SILENT_CHUNKS = os.getenv("SKIP_SILENT_CHUNKS", "false").strip().lower() in ("1", "true", "yes", "y")
 SILENCE_DETECTION_NOISE_DB = int(os.getenv("SILENCE_DETECTION_NOISE_DB", "-35"))
