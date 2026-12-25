@@ -261,6 +261,16 @@ function mergeTranscriptSummaries(current: TranscriptItem[], incoming: Transcrip
     const existing = current.find(item => item.id === next.id)
     if (!existing?.contentLoaded || next.contentLoaded) return next
 
+    // A list response is intentionally lightweight. Do not keep already
+    // loaded content when the server reports a newer output, such as a newly
+    // completed translation. Returning contentLoaded=false makes the detail
+    // effect fetch the fresh transcript and translation contents.
+    const existingUpdatedAt = Date.parse(existing.updatedAt || '')
+    const nextUpdatedAt = Date.parse(next.updatedAt || '')
+    if (Number.isFinite(existingUpdatedAt) && Number.isFinite(nextUpdatedAt) && nextUpdatedAt > existingUpdatedAt) {
+      return next
+    }
+
     return {
       ...next,
       contentLoaded: true,
@@ -630,12 +640,13 @@ export default function Upload() {
 
     void refresh()                    
 
-    const timer = setInterval(refresh, 30000)
+    const refreshDelay = postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status) ? 5000 : 30000
+    const timer = setInterval(refresh, refreshDelay)
     return () => {
       cancelled = true
       clearInterval(timer)
     }
-  }, [activeTab, fileDatesLoaded, filesDate])
+  }, [activeTab, fileDatesLoaded, filesDate, postProcessJob?.id, postProcessJob?.status])
 
   useEffect(() => {
     if (!selectedTranscript || selectedTranscript.contentLoaded) return
@@ -802,10 +813,24 @@ export default function Upload() {
           setPostProcessBackground(false)
           setPostProcessItemId(null)
           setPostProcessProgress(100)
-          if (job.transcript) {
-            setTranscripts(items => items.map(item => item.id === job.transcript!.id ? job.transcript! : item))
-            setSelectedTranscriptId(job.transcript.id)
-            setTranscriptView(job.transcript.hasSummary ? 'proceeding' : 'translations')
+          // Always reload detail from storage. The completion payload is useful
+          // for status, but an explicit detail request prevents a stale list
+          // snapshot from hiding newly written translations.
+          const completedId = job.transcript?.id || postProcessItemId
+          if (completedId) {
+            try {
+              const detail = await getTranscript(completedId)
+              if (!cancelled) {
+                setTranscripts(items => items.map(item => item.id === detail.id ? detail : item))
+                setSelectedTranscriptId(detail.id)
+                setTranscriptView(detail.translations.length > 0 ? 'translations' : detail.hasSummary ? 'proceeding' : 'transcript')
+              }
+            } catch {
+              if (job.transcript && !cancelled) {
+                setTranscripts(items => items.map(item => item.id === job.transcript!.id ? job.transcript! : item))
+                setSelectedTranscriptId(job.transcript.id)
+              }
+            }
           }
           showToast('Proceeding and translations are ready')
         }

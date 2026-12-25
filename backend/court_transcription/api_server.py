@@ -2378,11 +2378,16 @@ def _write_generated_text_outputs(
         try:
             meta = _load_metadata(folder)
             files = meta.get("s3Files", [])
-            # remove any duplicates
-            existing_names = {f.get("name") for f in files}
-            for e in s3_entries:
-                if e.get("name") not in existing_names:
-                    files.append(e)
+            # Replace existing records as well as adding new ones. Keeping the
+            # old record here leaves a stale updatedAt/size in metadata after a
+            # translation is regenerated, which can make the UI retain an old
+            # translation after a refresh.
+            by_name = {str(f.get("name") or ""): f for f in files}
+            for entry in s3_entries:
+                name = str(entry.get("name") or "")
+                if name:
+                    by_name[name] = entry
+            files = list(by_name.values())
             _update_metadata(folder, s3Files=files)
         except Exception:
             pass
