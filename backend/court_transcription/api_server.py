@@ -437,6 +437,14 @@ _firestore_profile_cache_lock = threading.Lock()
 # Operational event buffer 
 _event_buffer: collections.deque = collections.deque(maxlen=1000)
 
+# Activity logs are built from many S3 metadata files. Cache the assembled
+# result briefly so tab switches, filter changes, and the dashboard's refresh
+# do not repeat the same full-bucket scan.
+_activity_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]], list[str]]] = {}
+_activity_cache_lock = threading.Lock()
+_activity_dates_cache: tuple[float, list[dict[str, str]]] | None = None
+_activity_cache_ttl_seconds = 60.0
+
 _TOKEN_PRICES_KEY = "config/token_prices.json"
 _DEFAULT_TOKEN_PRICES: dict[str, float] = {
     "audioInput":     0.50,
@@ -3081,8 +3089,14 @@ def _activity_row_from_folder(folder: Path) -> dict[str, Any]:
 def admin_activity_log_dates(
     admin: AuthenticatedAdmin = Depends(_require_admin_user),
 ) -> dict[str, Any]:
+    global _activity_dates_cache
     if not S3_BUCKET:
         return {"dates": []}
+
+    now = time.monotonic()
+    with _activity_cache_lock:
+        if _activity_dates_cache and now - _activity_dates_cache[0] < _activity_cache_ttl_seconds:
+            return {"dates": list(_activity_dates_cache[1])}
 
     all_court_slugs = _list_court_slugs()
     dates: set[str] = set()
@@ -3108,7 +3122,10 @@ def admin_activity_log_dates(
                 if saved_at and len(saved_at) >= 10:
                     dates.add(saved_at[:10])
 
-    return {"dates": sorted([{"date": d, "severity": "Info"} for d in dates], key=lambda x: x["date"])}
+    result = sorted([{"date": d, "severity": "Info"} for d in dates], key=lambda x: x["date"])
+    with _activity_cache_lock:
+        _activity_dates_cache = (time.monotonic(), result)
+    return {"dates": result}
 
 @app.get("/api/admin/activity-log")
 def admin_activity_log(
@@ -3123,11 +3140,23 @@ def admin_activity_log(
         raise HTTPException(status_code=400, detail="Invalid court filter.")
 
     all_court_slugs = _list_court_slugs()
+    cache_key = (court or "", date or "")
+    now = time.monotonic()
+    with _activity_cache_lock:
+        cached = _activity_cache.get(cache_key)
+        if cached and now - cached[0] < _activity_cache_ttl_seconds:
+            return {"rows": list(cached[1]), "courts": list(cached[2] or all_court_slugs)}
+
     court_slugs = [court] if court else all_court_slugs
     folders: list[Path] = []
 
     for slug in court_slugs:
-        date_entries = _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/")
+        # A selected date is already known, so avoid listing every date folder.
+        date_entries = (
+            [{"Type": "directory", "Key": f"{S3_NAMESPACE}/{slug}/{date}/"}]
+            if date
+            else _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/")
+        )
         for date_entry in date_entries:
             if str(date_entry.get("Type") or "").lower() != "directory":
                 continue
@@ -3144,12 +3173,14 @@ def admin_activity_log(
 
     rows: list[dict[str, Any]] = []
     if folders:
-        with ThreadPoolExecutor(max_workers=min(8, len(folders))) as executor:
+        with ThreadPoolExecutor(max_workers=min(32, len(folders))) as executor:
             rows = list(executor.map(_activity_row_from_folder, folders))
 
     rows.sort(key=lambda r: r.get("savedAt", ""), reverse=True)
     if date:
         rows = [r for r in rows if r.get("savedAt", "").startswith(date)]
+    with _activity_cache_lock:
+        _activity_cache[cache_key] = (time.monotonic(), rows, all_court_slugs)
     return {"rows": rows, "courts": all_court_slugs}
 
 @app.get("/api/admin/operational-logs/dates")
