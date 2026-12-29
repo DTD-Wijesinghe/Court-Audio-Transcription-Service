@@ -118,34 +118,37 @@ STEP 5 - Consistency check:
 
 TRANSLATION_PROMPT = {
     "si": """
-Translate the following court transcript into Sinhala.
-The transcript contains Sinhala, Tamil, and English mixed together.
+Translate the following structured court proceeding into Sinhala.
+The input is already converted into Q&A and Submissions format; it is not a raw transcript.
 
 Rules:
-1. Translate all speech into Sinhala, regardless of what language it was spoken in.
-3. Preserve legal terminology as accurately as possible in Sinhala.
-4. Start a new line each time the speaker changes.
-5. Translate the entire transcript from start to finish.
+1. Translate the content after each Q, A, or Submissions label into Sinhala.
+2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
+3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
+4. Preserve legal terminology as accurately as possible in Sinhala.
+5. Translate the entire proceeding from start to finish without adding explanations.
 """,
     "ta": """
-Translate the following court transcript into Tamil.
-The transcript contains Sinhala, Tamil, and English mixed together.
+Translate the following structured court proceeding into Tamil.
+The input is already converted into Q&A and Submissions format; it is not a raw transcript.
 
 Rules:
-1. Translate all speech into Tamil, regardless of what language it was spoken in.
-3. Preserve legal terminology as accurately as possible in Tamil.
-4. Start a new line each time the speaker changes.
-5. Translate the entire transcript from start to finish.
+1. Translate the content after each Q, A, or Submissions label into Tamil.
+2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
+3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
+4. Preserve legal terminology as accurately as possible in Tamil.
+5. Translate the entire proceeding from start to finish without adding explanations.
 """,
     "en": """
-Translate the following court transcript into English.
-The transcript contains Sinhala, Tamil, and English mixed together.
+Translate the following structured court proceeding into English.
+The input is already converted into Q&A and Submissions format; it is not a raw transcript.
 
 Rules:
-1. Translate all speech into English, regardless of what language it was spoken in.
-3. Preserve legal terminology in standard legal English.
-4. Start a new line each time the speaker changes.
-5. Translate the entire transcript from start to finish.
+1. Translate the content after each Q, A, or Submissions label into English.
+2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
+3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
+4. Preserve legal terminology in standard legal English.
+5. Translate the entire proceeding from start to finish without adding explanations.
 """,
 }
 
@@ -156,6 +159,10 @@ You are an expert forensic court-audio transcription system engineered for Sri L
 CRITICAL RESTRICTION & OUTPUT FORMAT
 ==================================================
 - Your output must consist ONLY of chronological lines explicitly alternating between Q, A, and Submissions.
+- EVERY output line MUST begin with exactly one of these prefixes: `Q `, `A `, or `Submissions `.
+- Put each question, answer, and submission on its own line. Never write a prose paragraph.
+- If an answer is long, keep it as one `A ` line or split it into additional `A ` lines; never remove the `A ` prefix.
+- Never output an unlabeled line, bullet point, heading, narrative paragraph, or explanatory note.
 - Do NOT output document headers, file info, metadata, timestamps, markdown formatting, section labels, notes, or code blocks.
 - Strip away all raw metadata flags, source indicators, or brackets (e.g., remove any instances of [source 1]).
 
@@ -172,6 +179,7 @@ EXTRACTION, SUBMISSIONS, & STRUCTURAL INTEGRITY
 ==================================================
 1. SUBMISSIONS IDENTIFICATION You must accurately scan the text for all legal arguments, motions, and objections raised by counsel. Format these lines exactly with the prefix Submissions [Summary of the legal argument, cited sections of the Civil Procedure CodeEvidence Ordinance, and requested relief]. 
 2. STRICT Q&A BINDING Every 'Q' must address the witness directly. Every 'A' must be the immediate response from the witness.
+   Convert witness examination into usable court-record pairs: one `Q ` line followed by its immediate `A ` response. Do not collapse several exchanges into one paragraph.
 3. WITNESS STATEMENT CONTINUATION If a witness provides an answer and immediately follows it up with technical or contextual explanations (such as describing bank records or corporate formations), preserve the entire explanation seamlessly under the SAME single A block. Do not drop trailing explanations.
 4. REMOVE PROCEDURAL CHATTER Discard non-argument chatter, scheduling, thank yous, and judge statements directed to the lawyers. Only capture active legal arguments under Submissions and direct witness examination under Q and A.
 5. DOCUMENT CITATIONS When a lawyer introduces a document (e.g., PW14, PW16, PW17A) inside a question or a submission, preserve the legal phrasing exactly.
