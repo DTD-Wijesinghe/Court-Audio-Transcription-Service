@@ -59,6 +59,87 @@ def is_frequency_penalty_validation_error(exc: Exception) -> bool:
     ) and ("invalid" in message or "unknown" in message or "unsupported" in message)
 
 
+def normalize_usage_metadata(usage_obj: object) -> dict[str, int]:
+    """Normalize online Gemini usage into the metadata shape used by reports."""
+    if not usage_obj:
+        return {}
+    if hasattr(usage_obj, "model_dump"):
+        usage = usage_obj.model_dump(exclude_none=True)
+    elif hasattr(usage_obj, "to_dict"):
+        usage = usage_obj.to_dict()
+    elif isinstance(usage_obj, dict):
+        usage = usage_obj
+    else:
+        return {}
+
+    def value(*keys: str) -> int:
+        for key in keys:
+            raw = usage.get(key)
+            if raw is not None:
+                try:
+                    return int(raw)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    def details(*keys: str) -> list[dict]:
+        for key in keys:
+            raw = usage.get(key)
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+        return []
+
+    def detail_value(item: dict, *keys: str) -> int:
+        for key in keys:
+            raw = item.get(key)
+            if raw is not None:
+                try:
+                    return int(raw)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    prompt_details = details("promptTokensDetails", "prompt_tokens_details")
+    candidate_details = details("candidatesTokensDetails", "candidates_tokens_details")
+    audio_input = sum(
+        detail_value(item, "tokenCount", "token_count")
+        for item in prompt_details
+        if str(item.get("modality", "")).upper().endswith("AUDIO")
+    )
+    text_input = sum(
+        detail_value(item, "tokenCount", "token_count")
+        for item in prompt_details
+        if str(item.get("modality", "")).upper().endswith("TEXT")
+    )
+    text_output = sum(
+        detail_value(item, "tokenCount", "token_count")
+        for item in candidate_details
+        if str(item.get("modality", "")).upper().endswith("TEXT")
+    )
+    prompt_total = value("promptTokenCount", "prompt_token_count")
+    candidate_total = value("candidatesTokenCount", "candidates_token_count")
+    if not text_input and not audio_input and prompt_total:
+        text_input = prompt_total
+    if not text_output and candidate_total:
+        text_output = candidate_total
+
+    thinking = value("thoughtsTokenCount", "thoughts_token_count")
+    if not thinking:
+        thinking = sum(
+            detail_value(item, "tokenCount", "token_count")
+            for item in candidate_details
+            if str(item.get("modality", "")).upper().endswith("THINKING")
+        )
+    return {
+        "audioInput": audio_input,
+        "textInput": text_input,
+        "textOutput": text_output,
+        "thinkingTokens": thinking,
+        "cachedTokens": value("cachedContentTokenCount", "cached_content_token_count"),
+        "total": value("totalTokenCount", "total_token_count") or prompt_total + candidate_total,
+    }
+
+
 def _normalize_vertex_model_name(model: str) -> str:
     """
     Vertex AI publisher models are resource names like:
@@ -202,13 +283,7 @@ def transcribe_audio_online(
         text = (getattr(response, "text", "") or "").strip()
         if not text:
             raise RuntimeError(f"Online transcription returned no text for {request_id}")
-        usage_obj = getattr(response, "usage_metadata", None)
-        usage = {}
-        if usage_obj is not None:
-            if hasattr(usage_obj, "model_dump"):
-                usage = usage_obj.model_dump(exclude_none=True)
-            elif hasattr(usage_obj, "to_dict"):
-                usage = usage_obj.to_dict()
+        usage = normalize_usage_metadata(getattr(response, "usage_metadata", None))
         return request_id, text, usage
 
     results: dict[str, str] = {}
@@ -237,7 +312,7 @@ def generate_text_requests_online(
 
     requested_model = (model_override or GEMINI_MODEL or BATCH_FALLBACK_MODEL).strip()
 
-    def one(item: tuple[str, str]) -> tuple[str, str]:
+    def one(item: tuple[str, str]) -> tuple[str, str, dict[str, int]]:
         request_id, prompt = item
         client = genai.Client(
             vertexai=True,
@@ -259,7 +334,7 @@ def generate_text_requests_online(
         text = (getattr(response, "text", "") or "").strip()
         if not text:
             raise RuntimeError(f"Online text generation returned no text for {request_id}")
-        return request_id, text
+        return request_id, text, normalize_usage_metadata(getattr(response, "usage_metadata", None))
 
     if not requests:
         return {}
@@ -269,8 +344,10 @@ def generate_text_requests_online(
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="online-post-process") as executor:
         futures = [executor.submit(one, item) for item in requests]
         for future in as_completed(futures):
-            request_id, text = future.result()
+            request_id, text, usage = future.result()
             results[request_id] = text
+            if usage:
+                results[f"{request_id}__usage"] = usage
     return results
 
 

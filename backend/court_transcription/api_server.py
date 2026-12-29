@@ -2214,11 +2214,15 @@ def _process_upload_job(
                         for request_id, text in online_results.items():
                             if request_id.endswith("__usage"):
                                 continue
-                            output_file.write(json.dumps({
+                            result_line = {
                                 "id": request_id,
                                 "status": "OK",
                                 "response": {"candidates": [{"content": {"parts": [{"text": text}]}}]},
-                            }, ensure_ascii=False) + "\n")
+                            }
+                            usage = online_results.get(f"{request_id}__usage")
+                            if usage:
+                                result_line["response"]["usageMetadata"] = usage
+                            output_file.write(json.dumps(result_line, ensure_ascii=False) + "\n")
                     online_blob = f"online_outputs/{timestamp}_{job_id}_transcription/results.jsonl"
                     upload_to_gcs(str(online_jsonl), OUTPUT_BUCKET, online_blob)
                     online_jsonl.unlink(missing_ok=True)
@@ -2566,6 +2570,13 @@ def _process_post_processing_job(
                         for idx, chunk in enumerate(transcript_chunks)
                     ]
                     summary_results = generate_text_requests_online(online_requests, model_override=FAST_MODEL)
+                    summary_usage_entries = {
+                        k: v for k, v in summary_results.items() if k.endswith("__usage")
+                    }
+                    summary_usage = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
+                    summary_results = {
+                        k: v for k, v in summary_results.items() if not k.endswith("__usage")
+                    }
                     _log_event(
                         "Info", "Vertex AI", "Online proceeding generation completed",
                         f"requests: {len(online_requests)}",
@@ -2705,6 +2716,12 @@ def _process_post_processing_job(
                         translation_results = generate_text_requests_online(
                             online_requests, model_override=FAST_MODEL,
                         )
+                        translation_usage_entries = {
+                            k: v for k, v in translation_results.items() if k.endswith("__usage")
+                        }
+                        translation_results = {
+                            k: v for k, v in translation_results.items() if not k.endswith("__usage")
+                        }
                         _log_event(
                             "Info", "Vertex AI", "Online translation generation completed",
                             f"requests: {len(online_requests)}",
