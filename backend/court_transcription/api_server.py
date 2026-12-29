@@ -440,7 +440,7 @@ _event_buffer: collections.deque = collections.deque(maxlen=1000)
 # Activity logs are built from many S3 metadata files. Cache the assembled
 # result briefly so tab switches, filter changes, and the dashboard's refresh
 # do not repeat the same full-bucket scan.
-_activity_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]], list[str]]] = {}
+_activity_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]], list[str]]] = {}
 _activity_cache_lock = threading.Lock()
 _activity_dates_cache: tuple[float, list[dict[str, str]]] | None = None
 _activity_cache_ttl_seconds = 60.0
@@ -2972,8 +2972,10 @@ def _list_court_slugs() -> list[str]:
     return slugs
 
 
-def _activity_row_from_folder(folder: Path) -> dict[str, Any]:
-    metadata = _load_metadata(folder)
+def _activity_row_from_folder(folder: Path, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Activity-log callers can discover folders from the S3 object index. The
+    # optional metadata argument keeps the helper reusable without extra I/O.
+    metadata = metadata if metadata is not None else _load_metadata(folder)
     token_usage = metadata.get("tokenUsage") or _empty_token_usage()
     translations_usage = token_usage.get("translations", {}) or {}
 
@@ -3085,6 +3087,36 @@ def _activity_row_from_folder(folder: Path) -> dict[str, Any]:
         "savedAt": metadata.get("savedAt", ""),
     }
 
+
+def _activity_metadata_entries(
+    court_slugs: list[str], date: str | None = None,
+) -> list[tuple[Path, dict[str, object]]]:
+    """Find activity metadata with one recursive S3 listing per court.
+
+    The old implementation listed every date and case directory separately.
+    That created a large number of S3 round trips before the first activity row
+    could be returned. Metadata objects already form a compact index, so use
+    one prefix listing per court and derive the transcript folder directly.
+    """
+    entries: list[tuple[Path, dict[str, object]]] = []
+    namespace_prefix = f"{S3_NAMESPACE.strip('/')}/"
+    for slug in court_slugs:
+        prefix = f"{namespace_prefix}{slug}/"
+        if date:
+            prefix = f"{prefix}{date}/"
+        for obj in _list_s3_prefix_objects(prefix):
+            key = str(obj.get("Key") or "")
+            if not key.startswith(namespace_prefix) or not key.endswith("/metadata.json"):
+                continue
+            relative = key[len(namespace_prefix):].strip("/").split("/")
+            if len(relative) != 4 or relative[0] != slug or relative[3] != "metadata.json":
+                continue
+            date_value, case_folder = relative[1], relative[2]
+            if not VALID_DATE.match(date_value) or (date and date_value != date):
+                continue
+            entries.append((TRANSCRIPTS_DIR / slug / date_value / case_folder, obj))
+    return entries
+
 @app.get("/api/admin/activity-log/dates")
 def admin_activity_log_dates(
     admin: AuthenticatedAdmin = Depends(_require_admin_user),
@@ -3131,6 +3163,7 @@ def admin_activity_log_dates(
 def admin_activity_log(
     court: str | None = None,
     date: str | None = None,
+    limit: int = 200,
     admin: AuthenticatedAdmin = Depends(_require_admin_user),
 ) -> dict[str, Any]:
     if not S3_BUCKET:
@@ -3139,8 +3172,9 @@ def admin_activity_log(
     if court and not SAFE_COURT_SEGMENT.fullmatch(court):
         raise HTTPException(status_code=400, detail="Invalid court filter.")
 
+    limit = max(1, min(int(limit), 500))
     all_court_slugs = _list_court_slugs()
-    cache_key = (court or "", date or "")
+    cache_key = (court or "", date or "", str(limit))
     now = time.monotonic()
     with _activity_cache_lock:
         cached = _activity_cache.get(cache_key)
@@ -3148,33 +3182,25 @@ def admin_activity_log(
             return {"rows": list(cached[1]), "courts": list(cached[2] or all_court_slugs)}
 
     court_slugs = [court] if court else all_court_slugs
-    folders: list[Path] = []
+    metadata_entries = _activity_metadata_entries(court_slugs, date)
+    # S3 LastModified is available from the listing, so avoid downloading old
+    # metadata records when the activity page only needs the newest rows.
+    metadata_entries.sort(
+        key=lambda item: str(item[1].get("LastModified") or ""), reverse=True,
+    )
+    metadata_entries = metadata_entries[:limit]
 
-    for slug in court_slugs:
-        # A selected date is already known, so avoid listing every date folder.
-        date_entries = (
-            [{"Type": "directory", "Key": f"{S3_NAMESPACE}/{slug}/{date}/"}]
-            if date
-            else _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/")
-        )
-        for date_entry in date_entries:
-            if str(date_entry.get("Type") or "").lower() != "directory":
-                continue
-            date_value = str(date_entry.get("Key") or "").strip("/").rsplit("/", 1)[-1]
-            if not VALID_DATE.match(date_value):
-                continue
-            case_entries = _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/{date_value}/")
-            for case_entry in case_entries:
-                if str(case_entry.get("Type") or "").lower() != "directory":
-                    continue
-                case_folder = str(case_entry.get("Key") or "").strip("/").rsplit("/", 1)[-1]
-                if case_folder:
-                    folders.append(TRANSCRIPTS_DIR / slug / date_value / case_folder)
+    def _load_activity_entry(entry: tuple[Path, dict[str, object]]) -> dict[str, Any]:
+        folder, _ = entry
+        try:
+            return _activity_row_from_folder(folder)
+        except Exception:
+            return {}
 
     rows: list[dict[str, Any]] = []
-    if folders:
-        with ThreadPoolExecutor(max_workers=min(32, len(folders))) as executor:
-            rows = list(executor.map(_activity_row_from_folder, folders))
+    if metadata_entries:
+        with ThreadPoolExecutor(max_workers=min(32, len(metadata_entries))) as executor:
+            rows = [row for row in executor.map(_load_activity_entry, metadata_entries) if row]
 
     rows.sort(key=lambda r: r.get("savedAt", ""), reverse=True)
     if date:
