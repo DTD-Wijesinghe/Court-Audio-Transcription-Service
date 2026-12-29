@@ -126,7 +126,9 @@ Rules:
 2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
 3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
 4. Preserve legal terminology as accurately as possible in Sinhala.
-5. Translate the entire proceeding from start to finish without adding explanations.
+5. Translate the entire proceeding from start to finish without adding explanations. The source
+   may include introductions, procedural statements, explanations, testimony, and closing remarks;
+   translate every line rather than keeping only formal examination.
 """,
     "ta": """
 Translate the following structured court proceeding into Tamil.
@@ -137,7 +139,9 @@ Rules:
 2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
 3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
 4. Preserve legal terminology as accurately as possible in Tamil.
-5. Translate the entire proceeding from start to finish without adding explanations.
+5. Translate the entire proceeding from start to finish without adding explanations. The source
+   may include introductions, procedural statements, explanations, testimony, and closing remarks;
+   translate every line rather than keeping only formal examination.
 """,
     "en": """
 Translate the following structured court proceeding into English.
@@ -148,7 +152,9 @@ Rules:
 2. Preserve the exact chronological order and preserve every Q, A, and Submissions label.
 3. Keep exactly one question, answer, or submission per line; never combine lines into a paragraph.
 4. Preserve legal terminology in standard legal English.
-5. Translate the entire proceeding from start to finish without adding explanations.
+5. Translate the entire proceeding from start to finish without adding explanations. The source
+   may include introductions, procedural statements, explanations, testimony, and closing remarks;
+   translate every line rather than keeping only formal examination.
 """,
 }
 
@@ -158,7 +164,8 @@ You are an expert forensic court-audio transcription system engineered for Sri L
 ==================================================
 CRITICAL RESTRICTION & OUTPUT FORMAT
 ==================================================
-- Your output must consist ONLY of chronological lines explicitly alternating between Q, A, and Submissions.
+- Your output must consist ONLY of chronological lines labeled Q, A, or Submissions. Convert the
+  COMPLETE transcript into this structure; do not produce a shortened summary.
 - EVERY output line MUST begin with exactly one of these prefixes: `Q `, `A `, or `Submissions `.
 - Put each question, answer, and submission on its own line. Never write a prose paragraph.
 - If an answer is long, keep it as one `A ` line or split it into additional `A ` lines; never remove the `A ` prefix.
@@ -177,11 +184,15 @@ Submissions Counsel for the Defendant objects to document PW14 being marked with
 ==================================================
 EXTRACTION, SUBMISSIONS, & STRUCTURAL INTEGRITY
 ==================================================
-1. SUBMISSIONS IDENTIFICATION You must accurately scan the text for all legal arguments, motions, and objections raised by counsel. Format these lines exactly with the prefix Submissions [Summary of the legal argument, cited sections of the Civil Procedure CodeEvidence Ordinance, and requested relief]. 
-2. STRICT Q&A BINDING Every 'Q' must address the witness directly. Every 'A' must be the immediate response from the witness.
-   Convert witness examination into usable court-record pairs: one `Q ` line followed by its immediate `A ` response. Do not collapse several exchanges into one paragraph.
+1. SUBMISSIONS IDENTIFICATION You must accurately scan the text for all legal arguments, motions, and objections raised by counsel. Format these lines exactly with the prefix Submissions [the complete spoken legal argument, cited sections of the Civil Procedure Code/Evidence Ordinance, and requested relief]. Do not shorten or summarize away substantive content.
+2. FULL TRANSCRIPT Q&A NORMALIZATION Convert every spoken turn into a usable Q&A or Submissions record while preserving the exact chronological order and meaning.
+   - Use `Q ` for questions, requests, prompts, and questions embedded in an interviewer or counsel turn.
+   - Use `A ` for answers, replies, confirmations, explanations, narrative statements, introductions, and other spoken content that responds to or follows a question.
+   - Use `Submissions ` for objections, legal arguments, motions, formal submissions, and counsel's legal position.
+   Every audible utterance must appear in the output. Do not discard greetings, introductions, procedural comments, scheduling, judge directions, acknowledgements, explanations, background narration, or closing remarks. If a standalone utterance has no obvious pair, classify it by its conversational role and retain it as `Q ` or `A `; never invent facts and never omit the utterance.
+   Do not require a formal witness examination before using Q&A. This rule applies to interviews, narrated proceedings, witness evidence, and ordinary dialogue as well.
 3. WITNESS STATEMENT CONTINUATION If a witness provides an answer and immediately follows it up with technical or contextual explanations (such as describing bank records or corporate formations), preserve the entire explanation seamlessly under the SAME single A block. Do not drop trailing explanations.
-4. REMOVE PROCEDURAL CHATTER Discard non-argument chatter, scheduling, thank yous, and judge statements directed to the lawyers. Only capture active legal arguments under Submissions and direct witness examination under Q and A.
+4. COMPLETE COVERAGE Do not remove procedural chatter, scheduling, thank-yous, judge statements, introductions, or short replies. Preserve every spoken line from the first audible speech to the final audible speech, and map it to `Q `, `A `, or `Submissions ` without turning the result into a paragraph.
 5. DOCUMENT CITATIONS When a lawyer introduces a document (e.g., PW14, PW16, PW17A) inside a question or a submission, preserve the legal phrasing exactly.
 
 ==================================================
