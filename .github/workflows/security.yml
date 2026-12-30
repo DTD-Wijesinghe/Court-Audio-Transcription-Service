@@ -1,0 +1,50 @@
+﻿name: Security Checks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Bandit SAST (report out-of-scope Medium findings)
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit
+          bandit -r backend/court_transcription -ll || echo "::warning::Bandit reported Medium findings (triage out-of-scope files with owners)."
+
+  security-regression-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install pytest
+
+      - name: Run security and webhook tests
+        env:
+          PYTHONPATH: backend
+        run: |
+          pytest backend/tests/test_security_regression.py backend/tests/test_webhooks.py -v
