@@ -437,6 +437,18 @@ def download_and_parse_results(output_gcs_prefix: str) -> dict:
 
                 usage = response.get("usageMetadata", {})
                 if usage:
+                    # Online requests store the already-normalized usage shape;
+                    # batch responses use Vertex's modality detail shape.
+                    if "total" in usage or "textInput" in usage:
+                        results[f"{request_id}__usage"] = {
+                            "audioInput": int(usage.get("audioInput", 0) or 0),
+                            "textInput": int(usage.get("textInput", 0) or 0),
+                            "textOutput": int(usage.get("textOutput", 0) or 0),
+                            "thinkingTokens": int(usage.get("thinkingTokens", 0) or 0),
+                            "cachedTokens": int(usage.get("cachedTokens", 0) or 0),
+                            "total": int(usage.get("total", 0) or 0),
+                        }
+                        continue
                     prompt_details = usage.get("promptTokensDetails", []) or []
                     candidate_details = usage.get("candidatesTokensDetails", []) or []
 

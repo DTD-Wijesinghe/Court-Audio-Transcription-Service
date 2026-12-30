@@ -714,8 +714,12 @@ export default function AdminDashboard() {
     ? { cls: 'sys-pill-warn', dotCls: 'live-dot-warn', text: 'Server storage warning' }
     : sysLiveLevel === 'Error'
     ? { cls: 'sys-pill-err',  dotCls: 'live-dot-err',  text: 'System error detected'         }
+    // A warning event such as transcript repetition repair is non-fatal and
+    // should remain visible in the log table without falsely marking the
+    // entire service as degraded. Storage and connection states above remain
+    // the authoritative health indicators.
     : sysLiveLevel === 'Warning'
-    ? { cls: 'sys-pill-warn', dotCls: 'live-dot-warn', text: 'Degraded performance'       }
+    ? { cls: 'sys-pill-ok',   dotCls: 'live-dot',      text: 'System operational'         }
     : { cls: 'sys-pill-ok',   dotCls: 'live-dot',      text: 'System operational' }
   return (
     <div className="admin-page">
