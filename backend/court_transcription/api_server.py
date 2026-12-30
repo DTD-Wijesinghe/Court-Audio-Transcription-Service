@@ -38,8 +38,10 @@ from .batch_jobs import (
     build_transcript_audit_jsonl,
     build_transcript_repair_jsonl,
     build_transcription_jsonl,
+    generate_text_requests_online,
     is_frequency_penalty_validation_error,
     submit_batch_job,
+    transcribe_audio_online,
     wait_for_batch_job,
 )
 from .chunking import (
@@ -89,6 +91,8 @@ from .config import (
     S3_NAMESPACE,
     REPETITION_REPAIR_MIN_REMOVED,
     TRANSCRIPTION_QUALITY,
+    TRANSCRIPTION_EXECUTION_MODE,
+    POST_PROCESS_EXECUTION_MODE,
 )
 from .gcs_utils import SUPPORTED_AUDIO_EXTENSIONS, download_and_parse_results, get_mime_type, upload_audio_file, upload_to_gcs
 from .output_utils import build_header, remove_repetition_loops, save_results_locally, transcript_text_to_srt, write_txt
@@ -127,6 +131,7 @@ from .temp_storage import (
 )
 from .security import InMemoryRateLimiter, request_client_key
 from .service_auth import ServiceClaims, ServiceTokenError, verify_service_token
+from .prompts import SUMMARY_PROMPT, TRANSLATION_PROMPT
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
@@ -431,6 +436,14 @@ _firestore_profile_cache_lock = threading.Lock()
 
 # Operational event buffer 
 _event_buffer: collections.deque = collections.deque(maxlen=1000)
+
+# Activity logs are built from many S3 metadata files. Cache the assembled
+# result briefly so tab switches, filter changes, and the dashboard's refresh
+# do not repeat the same full-bucket scan.
+_activity_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]], list[str]]] = {}
+_activity_cache_lock = threading.Lock()
+_activity_dates_cache: tuple[float, list[dict[str, str]]] | None = None
+_activity_cache_ttl_seconds = 60.0
 
 _TOKEN_PRICES_KEY = "config/token_prices.json"
 _DEFAULT_TOKEN_PRICES: dict[str, float] = {
@@ -2166,14 +2179,91 @@ def _process_upload_job(
         if chunk_count:
             print(f"[upload] Prepared {chunk_count} chunk(s) from {chunk_group_count} source file(s)")
 
-        # 3. Build + submit Vertex AI batch job
+        # 3. Prefer low-latency online transcription. Batch remains a safe
+        # fallback when online generation is unavailable or quota-limited.
         _set_job(job_id, status="submitted_to_vertex", message="Submitting transcription request to Vertex AI")
         timestamp = _now_colombo().strftime("%Y%m%d_%H%M%S")
+        transcription_quality = _selected_transcription_quality()
+        transcription_model = _selected_transcription_model()
+
+        common_job_data = dict(
+            gcsUri=gcs_uri,
+            audioUris=audio_uris,
+            chunkGroupCount=chunk_group_count,
+            audioChunkCount=chunk_count,
+            audioDurationSeconds=total_audio_duration_seconds,
+            s3AudioUri=s3_audio_uris[0] if s3_audio_uris else "",
+            s3AudioUris=s3_audio_uris,
+            caseNumber=case_number,
+            caseFolder=case_folder,
+            hearingDate=hearing_date,
+            court=court,
+            courtSlug=court_slug,
+            uploadedBy=uploaded_by,
+            uploaderUid=uploader_uid,
+            storedAudioName=stored_audio_names[0],
+            storedAudioNames=stored_audio_names,
+            transcriptionQuality=transcription_quality,
+            transcriptionModel=transcription_model,
+            timestamp=timestamp,
+        )
+
+        if TRANSCRIPTION_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+            try:
+                online_results = transcribe_audio_online(
+                    audio_uris,
+                    quality=transcription_quality,
+                    model_override=transcription_model,
+                )
+                if online_results:
+                    online_prefix = f"gs://{OUTPUT_BUCKET}/online_outputs/{timestamp}_{job_id}_transcription/"
+                    online_jsonl = Path(workspace) / "batch" / f"online_transcription_{job_id}.jsonl"
+                    with online_jsonl.open("w", encoding="utf-8") as output_file:
+                        for request_id, text in online_results.items():
+                            if request_id.endswith("__usage"):
+                                continue
+                            result_line = {
+                                "id": request_id,
+                                "status": "OK",
+                                "response": {"candidates": [{"content": {"parts": [{"text": text}]}}]},
+                            }
+                            usage = online_results.get(f"{request_id}__usage")
+                            if usage:
+                                result_line["response"]["usageMetadata"] = usage
+                            output_file.write(json.dumps(result_line, ensure_ascii=False) + "\n")
+                    online_blob = f"online_outputs/{timestamp}_{job_id}_transcription/results.jsonl"
+                    upload_to_gcs(str(online_jsonl), OUTPUT_BUCKET, online_blob)
+                    online_jsonl.unlink(missing_ok=True)
+                    common_job_data["outputGcsPrefix"] = online_prefix
+                    _set_job(
+                        job_id,
+                        status="processing",
+                        message="Online transcription completed; finalizing transcript",
+                        **common_job_data,
+                    )
+                    _log_event(
+                        "Info", "Vertex AI",
+                        f"Online transcription completed - {chunk_count} chunk(s)",
+                        f"model: {transcription_model} · mode: {TRANSCRIPTION_EXECUTION_MODE}",
+                        job_id=job_id, case_number=case_number,
+                        court=court, uploaded_by=uploaded_by,
+                    )
+                    _finalize_vertex_job(job_id, _get_job(job_id))
+                    return
+            except Exception as online_exc:
+                print(f"[online] Transcription failed; falling back to Batch API: {online_exc}")
+                _log_event(
+                    "Warning", "Vertex AI",
+                    "Online transcription unavailable; using Batch fallback",
+                    str(online_exc)[:200],
+                    job_id=job_id, case_number=case_number,
+                    court=court, uploaded_by=uploaded_by,
+                )
+
+        # Batch fallback path.
         jsonl_name = f"api_transcription_{timestamp}_{job_id}.jsonl"
         jsonl_local = str(Path(workspace) / "batch" / jsonl_name)
         jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-        transcription_quality = _selected_transcription_quality()
-        transcription_model = _selected_transcription_model()
 
         transcription_entries = build_transcription_jsonl(audio_uris, jsonl_local, quality=transcription_quality)
         if not transcription_entries:
@@ -2244,27 +2334,9 @@ def _process_upload_job(
             job_id,
             status="processing",               # poller watches for this status
             message="Vertex AI is transcribing in the background",
-            gcsUri=gcs_uri,
-            audioUris=audio_uris,
-            chunkGroupCount=chunk_group_count,
-            audioChunkCount=chunk_count,
-            audioDurationSeconds=total_audio_duration_seconds,
-            s3AudioUri=s3_audio_uris[0] if s3_audio_uris else "",
-            s3AudioUris=s3_audio_uris,
             vertexJobName=vertex_job.name,     # durable Vertex AI job identifier
             outputGcsPrefix=output_gcs_prefix,
-            caseNumber=case_number,
-            caseFolder=case_folder,
-            hearingDate=hearing_date,
-            court=court,
-            courtSlug=court_slug,
-            uploadedBy=uploaded_by,
-            uploaderUid=uploader_uid,
-            storedAudioName=stored_audio_names[0],
-            storedAudioNames=stored_audio_names,
-            transcriptionQuality=transcription_quality,
-            transcriptionModel=transcription_model,
-            timestamp=timestamp,
+            **common_job_data,
         )
 
     except Exception as exc:
@@ -2493,35 +2565,56 @@ def _process_post_processing_job(
                 message=f"Generating proceeding from verified transcript{chunk_label}",
             )
 
-            jsonl_name     = f"api_summary_{timestamp}_{job_id}.jsonl"
-            jsonl_local    = str(workspace / "batch" / jsonl_name)
-            jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-
-            if num_chunks == 1:
-                # short transcript — existing behaviour unchanged
-                build_text_jsonl(
-                    [source], {transcript_key: transcript_text},
-                    [], True, jsonl_local,
-                )
-            else:
-                # long transcript — one entry per chunk, all run in parallel
-                build_proceeding_chunks_jsonl(transcript_chunks, jsonl_local)
-
-            try:
-                jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
-            finally:
-                safe_unlink(jsonl_local)
-
             summary_prefix = f"gs://{OUTPUT_BUCKET}/batch_outputs/{timestamp}_{job_id}_summary/"
-            job, client = submit_batch_job(jsonl_gcs_uri, summary_prefix, model_override=FAST_MODEL)
-            success, job = wait_for_batch_job(job, client)
-            if not success:
-                raise RuntimeError("Proceeding generation failed.")
+            summary_results: dict[str, str] = {}
+            summary_usage = zero_usage
+            if POST_PROCESS_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+                try:
+                    online_requests = [
+                        (
+                            f"proceeding_chunk_{idx}" if num_chunks > 1 else f"0|{filename_stem}|summary",
+                            f"{SUMMARY_PROMPT.strip()}\n\n{chunk}",
+                        )
+                        for idx, chunk in enumerate(transcript_chunks)
+                    ]
+                    summary_results = generate_text_requests_online(online_requests, model_override=FAST_MODEL)
+                    summary_usage_entries = {
+                        k: v for k, v in summary_results.items() if k.endswith("__usage")
+                    }
+                    summary_usage = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
+                    summary_results = {
+                        k: v for k, v in summary_results.items() if not k.endswith("__usage")
+                    }
+                    _log_event(
+                        "Info", "Vertex AI", "Online proceeding generation completed",
+                        f"requests: {len(online_requests)}",
+                        job_id=job_id, case_number=metadata.get("caseNumber", ""),
+                        court=metadata.get("court", ""), uploaded_by=metadata.get("uploadedBy", ""),
+                    )
+                except Exception as online_exc:
+                    print(f"[online] Proceeding failed; falling back to Batch API: {online_exc}")
+                    summary_results = {}
 
-            summary_raw           = download_and_parse_results(summary_prefix)
-            summary_usage_entries = {k: v for k, v in summary_raw.items() if k.endswith("__usage")}
-            summary_usage         = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
-            summary_results       = {k: v for k, v in summary_raw.items() if not k.endswith("__usage")}
+            if not summary_results:
+                jsonl_name = f"api_summary_{timestamp}_{job_id}.jsonl"
+                jsonl_local = str(workspace / "batch" / jsonl_name)
+                jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
+                if num_chunks == 1:
+                    build_text_jsonl([source], {transcript_key: transcript_text}, [], True, jsonl_local)
+                else:
+                    build_proceeding_chunks_jsonl(transcript_chunks, jsonl_local)
+                try:
+                    jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
+                finally:
+                    safe_unlink(jsonl_local)
+                job, client = submit_batch_job(jsonl_gcs_uri, summary_prefix, model_override=FAST_MODEL)
+                success, job = wait_for_batch_job(job, client)
+                if not success:
+                    raise RuntimeError("Proceeding generation failed.")
+                summary_raw = download_and_parse_results(summary_prefix)
+                summary_usage_entries = {k: v for k, v in summary_raw.items() if k.endswith("__usage")}
+                summary_usage = _sum_usage_entries(summary_usage_entries) if summary_usage_entries else zero_usage
+                summary_results = {k: v for k, v in summary_raw.items() if not k.endswith("__usage")}
 
             if num_chunks == 1:
                 # short transcript — original key lookup
@@ -2605,41 +2698,68 @@ def _process_post_processing_job(
                     message=f"Generating translations from proceeding{chunk_label}",
                 )
 
-                jsonl_name     = f"api_translations_{timestamp}_{job_id}.jsonl"
-                jsonl_local    = str(workspace / "batch" / jsonl_name)
-                jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
-
-                if not any_chunked:
-                    # all languages fit in one chunk — existing behaviour unchanged
-                    translation_source_key = f"0|{filename_stem}|transcript"
-                    build_text_jsonl(
-                        [source],
-                        {translation_source_key: proceeding_text},
-                        translate_langs, False, jsonl_local,
-                    )
-                else:
-                    # per-language chunks — one entry per chunk per language
-                    build_translation_chunks_jsonl(lang_chunks, jsonl_local)
-
-                try:
-                    jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
-                finally:
-                    safe_unlink(jsonl_local)
-
                 translation_prefix = (
                     f"gs://{OUTPUT_BUCKET}/batch_outputs/"
                     f"{timestamp}_{job_id}_translations/"
                 )
-                job, client = submit_batch_job(
-                    jsonl_gcs_uri, translation_prefix, model_override=FAST_MODEL,
-                )
-                success, job = wait_for_batch_job(job, client)
-                if not success:
-                    raise RuntimeError("Translation job failed.")
+                translation_results: dict[str, str] = {}
+                # Online generation does not return batch usage entries, but
+                # The common aggregation path below still reads this mapping.
+                # Keep it initialized so successful online translations do not
+                # fail after generation with an UnboundLocalError.
+                translation_usage_entries: dict[str, dict] = {}
+                if POST_PROCESS_EXECUTION_MODE in {"online", "realtime", "low_latency"}:
+                    try:
+                        online_requests: list[tuple[str, str]] = []
+                        for lang in translate_langs:
+                            for idx, chunk in enumerate(lang_chunks[lang]):
+                                request_id = (
+                                    f"0|{filename_stem}|translate_{lang}"
+                                    if not any_chunked
+                                    else f"translation_chunk_{idx}_{lang}"
+                                )
+                                online_requests.append(
+                                    (request_id, f"{TRANSLATION_PROMPT[lang].strip()}\n\n{chunk}")
+                                )
+                        translation_results = generate_text_requests_online(
+                            online_requests, model_override=FAST_MODEL,
+                        )
+                        translation_usage_entries = {
+                            k: v for k, v in translation_results.items() if k.endswith("__usage")
+                        }
+                        translation_results = {
+                            k: v for k, v in translation_results.items() if not k.endswith("__usage")
+                        }
+                        _log_event(
+                            "Info", "Vertex AI", "Online translation generation completed",
+                            f"requests: {len(online_requests)}",
+                            job_id=job_id, case_number=metadata.get("caseNumber", ""),
+                            court=metadata.get("court", ""), uploaded_by=metadata.get("uploadedBy", ""),
+                        )
+                    except Exception as online_exc:
+                        print(f"[online] Translation failed; falling back to Batch API: {online_exc}")
+                        translation_results = {}
 
-                translation_raw           = download_and_parse_results(translation_prefix)
-                translation_usage_entries = {k: v for k, v in translation_raw.items() if k.endswith("__usage")}
-                translation_results       = {k: v for k, v in translation_raw.items() if not k.endswith("__usage")}
+                if not translation_results:
+                    jsonl_name = f"api_translations_{timestamp}_{job_id}.jsonl"
+                    jsonl_local = str(workspace / "batch" / jsonl_name)
+                    jsonl_gcs_blob = f"batch_inputs/{jsonl_name}"
+                    if not any_chunked:
+                        translation_source_key = f"0|{filename_stem}|transcript"
+                        build_text_jsonl([source], {translation_source_key: proceeding_text}, translate_langs, False, jsonl_local)
+                    else:
+                        build_translation_chunks_jsonl(lang_chunks, jsonl_local)
+                    try:
+                        jsonl_gcs_uri = upload_to_gcs(jsonl_local, INPUT_BUCKET, jsonl_gcs_blob)
+                    finally:
+                        safe_unlink(jsonl_local)
+                    job, client = submit_batch_job(jsonl_gcs_uri, translation_prefix, model_override=FAST_MODEL)
+                    success, job = wait_for_batch_job(job, client)
+                    if not success:
+                        raise RuntimeError("Translation job failed.")
+                    translation_raw = download_and_parse_results(translation_prefix)
+                    translation_usage_entries = {k: v for k, v in translation_raw.items() if k.endswith("__usage")}
+                    translation_results = {k: v for k, v in translation_raw.items() if not k.endswith("__usage")}
 
                 if not any_chunked:
                     # short — original key lookup, unchanged
@@ -2852,8 +2972,10 @@ def _list_court_slugs() -> list[str]:
     return slugs
 
 
-def _activity_row_from_folder(folder: Path) -> dict[str, Any]:
-    metadata = _load_metadata(folder)
+def _activity_row_from_folder(folder: Path, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Activity-log callers can discover folders from the S3 object index. The
+    # optional metadata argument keeps the helper reusable without extra I/O.
+    metadata = metadata if metadata is not None else _load_metadata(folder)
     token_usage = metadata.get("tokenUsage") or _empty_token_usage()
     translations_usage = token_usage.get("translations", {}) or {}
 
@@ -2965,12 +3087,48 @@ def _activity_row_from_folder(folder: Path) -> dict[str, Any]:
         "savedAt": metadata.get("savedAt", ""),
     }
 
+
+def _activity_metadata_entries(
+    court_slugs: list[str], date: str | None = None,
+) -> list[tuple[Path, dict[str, object]]]:
+    """Find activity metadata with one recursive S3 listing per court.
+
+    The old implementation listed every date and case directory separately.
+    That created a large number of S3 round trips before the first activity row
+    could be returned. Metadata objects already form a compact index, so use
+    one prefix listing per court and derive the transcript folder directly.
+    """
+    entries: list[tuple[Path, dict[str, object]]] = []
+    namespace_prefix = f"{S3_NAMESPACE.strip('/')}/"
+    for slug in court_slugs:
+        prefix = f"{namespace_prefix}{slug}/"
+        if date:
+            prefix = f"{prefix}{date}/"
+        for obj in _list_s3_prefix_objects(prefix):
+            key = str(obj.get("Key") or "")
+            if not key.startswith(namespace_prefix) or not key.endswith("/metadata.json"):
+                continue
+            relative = key[len(namespace_prefix):].strip("/").split("/")
+            if len(relative) != 4 or relative[0] != slug or relative[3] != "metadata.json":
+                continue
+            date_value, case_folder = relative[1], relative[2]
+            if not VALID_DATE.match(date_value) or (date and date_value != date):
+                continue
+            entries.append((TRANSCRIPTS_DIR / slug / date_value / case_folder, obj))
+    return entries
+
 @app.get("/api/admin/activity-log/dates")
 def admin_activity_log_dates(
     admin: AuthenticatedAdmin = Depends(_require_admin_user),
 ) -> dict[str, Any]:
+    global _activity_dates_cache
     if not S3_BUCKET:
         return {"dates": []}
+
+    now = time.monotonic()
+    with _activity_cache_lock:
+        if _activity_dates_cache and now - _activity_dates_cache[0] < _activity_cache_ttl_seconds:
+            return {"dates": list(_activity_dates_cache[1])}
 
     all_court_slugs = _list_court_slugs()
     dates: set[str] = set()
@@ -2996,12 +3154,16 @@ def admin_activity_log_dates(
                 if saved_at and len(saved_at) >= 10:
                     dates.add(saved_at[:10])
 
-    return {"dates": sorted([{"date": d, "severity": "Info"} for d in dates], key=lambda x: x["date"])}
+    result = sorted([{"date": d, "severity": "Info"} for d in dates], key=lambda x: x["date"])
+    with _activity_cache_lock:
+        _activity_dates_cache = (time.monotonic(), result)
+    return {"dates": result}
 
 @app.get("/api/admin/activity-log")
 def admin_activity_log(
     court: str | None = None,
     date: str | None = None,
+    limit: int = 200,
     admin: AuthenticatedAdmin = Depends(_require_admin_user),
 ) -> dict[str, Any]:
     if not S3_BUCKET:
@@ -3010,34 +3172,41 @@ def admin_activity_log(
     if court and not SAFE_COURT_SEGMENT.fullmatch(court):
         raise HTTPException(status_code=400, detail="Invalid court filter.")
 
+    limit = max(1, min(int(limit), 500))
     all_court_slugs = _list_court_slugs()
-    court_slugs = [court] if court else all_court_slugs
-    folders: list[Path] = []
+    cache_key = (court or "", date or "", str(limit))
+    now = time.monotonic()
+    with _activity_cache_lock:
+        cached = _activity_cache.get(cache_key)
+        if cached and now - cached[0] < _activity_cache_ttl_seconds:
+            return {"rows": list(cached[1]), "courts": list(cached[2] or all_court_slugs)}
 
-    for slug in court_slugs:
-        date_entries = _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/")
-        for date_entry in date_entries:
-            if str(date_entry.get("Type") or "").lower() != "directory":
-                continue
-            date_value = str(date_entry.get("Key") or "").strip("/").rsplit("/", 1)[-1]
-            if not VALID_DATE.match(date_value):
-                continue
-            case_entries = _list_s3_directory_entries(f"{S3_NAMESPACE}/{slug}/{date_value}/")
-            for case_entry in case_entries:
-                if str(case_entry.get("Type") or "").lower() != "directory":
-                    continue
-                case_folder = str(case_entry.get("Key") or "").strip("/").rsplit("/", 1)[-1]
-                if case_folder:
-                    folders.append(TRANSCRIPTS_DIR / slug / date_value / case_folder)
+    court_slugs = [court] if court else all_court_slugs
+    metadata_entries = _activity_metadata_entries(court_slugs, date)
+    # S3 LastModified is available from the listing, so avoid downloading old
+    # metadata records when the activity page only needs the newest rows.
+    metadata_entries.sort(
+        key=lambda item: str(item[1].get("LastModified") or ""), reverse=True,
+    )
+    metadata_entries = metadata_entries[:limit]
+
+    def _load_activity_entry(entry: tuple[Path, dict[str, object]]) -> dict[str, Any]:
+        folder, _ = entry
+        try:
+            return _activity_row_from_folder(folder)
+        except Exception:
+            return {}
 
     rows: list[dict[str, Any]] = []
-    if folders:
-        with ThreadPoolExecutor(max_workers=min(8, len(folders))) as executor:
-            rows = list(executor.map(_activity_row_from_folder, folders))
+    if metadata_entries:
+        with ThreadPoolExecutor(max_workers=min(32, len(metadata_entries))) as executor:
+            rows = [row for row in executor.map(_load_activity_entry, metadata_entries) if row]
 
     rows.sort(key=lambda r: r.get("savedAt", ""), reverse=True)
     if date:
         rows = [r for r in rows if r.get("savedAt", "").startswith(date)]
+    with _activity_cache_lock:
+        _activity_cache[cache_key] = (time.monotonic(), rows, all_court_slugs)
     return {"rows": rows, "courts": all_court_slugs}
 
 @app.get("/api/admin/operational-logs/dates")
