@@ -113,7 +113,13 @@ MAX_JSON_BODY_BYTES = max(1024, int(os.getenv("MAX_JSON_BODY_BYTES", str(5 * 102
 MAX_TRANSCRIPT_CHARS = max(1000, int(os.getenv("MAX_TRANSCRIPT_CHARS", "5000000")))
 IDEMPOTENCY_TTL_SECONDS = max(60, int(os.getenv("IDEMPOTENCY_TTL_SECONDS", "86400")))
 IDEMPOTENCY_MAX_ENTRIES = max(100, int(os.getenv("IDEMPOTENCY_MAX_ENTRIES", "10000")))
-S3_SERVER_SIDE_ENCRYPTION = os.getenv("S3_SERVER_SIDE_ENCRYPTION", "AES256").strip() or "AES256"
+S3_SERVER_SIDE_ENCRYPTION = (
+    os.getenv("S3_SERVER_SIDE_ENCRYPTION", "AES256").strip().strip('"') or "AES256"
+)
+
+S3_KMS_KEY_ID = (
+    os.getenv("S3_KMS_KEY_ID", "").strip().strip('"')
+)
 
 # Local temporary-storage safety. Permanent transcripts/audio remain in S3/GCS.
 _default_temp_root = "/var/tmp/court-transcription" if os.name != "nt" else str(Path(tempfile.gettempdir()) / "court-transcription")

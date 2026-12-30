@@ -49,6 +49,50 @@ class S3UtilsTests(unittest.TestCase):
         )
         self.assertEqual(uri, "s3://court-bucket/transcripts/case/transcript.txt")
 
+    @patch("court_transcription.s3_utils.S3_KMS_KEY_ID", "test-kms-key-id")
+    @patch("court_transcription.s3_utils.S3_SERVER_SIDE_ENCRYPTION", "aws:kms")
+    @patch("court_transcription.s3_utils._s3_client")
+    def test_upload_bytes_uses_kms_encryption(self, client_factory):
+        client = client_factory.return_value
+
+        uri = s3_utils.upload_bytes(
+            "court-bucket",
+            "transcripts/case/transcript.txt",
+            b"court text",
+            content_type="text/plain",
+        )
+
+        client.put_object.assert_called_once_with(
+            Bucket="court-bucket",
+            Key="transcripts/case/transcript.txt",
+            Body=b"court text",
+            ContentType="text/plain",
+            ServerSideEncryption="aws:kms",
+            SSEKMSKeyId="test-kms-key-id",
+        )
+
+        self.assertEqual(
+            uri,
+            "s3://court-bucket/transcripts/case/transcript.txt",
+        )
+
+    @patch("court_transcription.s3_utils.S3_KMS_KEY_ID", "")
+    @patch("court_transcription.s3_utils.S3_SERVER_SIDE_ENCRYPTION", "aws:kms")
+    def test_kms_encryption_requires_key_id(self):
+        with self.assertRaisesRegex(ValueError, "S3_KMS_KEY_ID"):
+            s3_utils._s3_encryption_args()
+
+    @patch(
+        "court_transcription.s3_utils.S3_SERVER_SIDE_ENCRYPTION",
+        "invalid-encryption",
+    )
+    def test_unsupported_encryption_algorithm_raises_error(self):
+        with self.assertRaisesRegex(
+            ValueError,
+            "Unsupported S3 server-side encryption algorithm",
+        ):
+            s3_utils._s3_encryption_args()
+
     @patch("court_transcription.s3_utils._s3_client")
     def test_list_directory_entries_returns_immediate_objects_and_directories(self, client_factory):
         paginator = MagicMock()

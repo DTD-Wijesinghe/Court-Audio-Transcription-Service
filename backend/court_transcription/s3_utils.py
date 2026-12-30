@@ -8,7 +8,7 @@ from typing import Iterator, Optional
 import boto3
 from botocore.exceptions import ClientError
 
-from .config import S3_SERVER_SIDE_ENCRYPTION
+from .config import S3_KMS_KEY_ID, S3_SERVER_SIDE_ENCRYPTION
 
 
 def _require_bucket(bucket: str) -> str:
@@ -30,6 +30,30 @@ def _storage_uri(bucket: str, key: str) -> str:
 def _s3_client(region: str | None = None):
     return boto3.client("s3", region_name=region or None)
 
+def _s3_encryption_args() -> dict[str, str]:
+    """Return the configured S3 server-side encryption parameters."""
+    algorithm = S3_SERVER_SIDE_ENCRYPTION.strip().lower()
+
+    if algorithm == "aes256":
+        return {"ServerSideEncryption": "AES256"}
+
+    if algorithm == "aws:kms":
+        if not S3_KMS_KEY_ID:
+            raise ValueError(
+                "S3_KMS_KEY_ID must be configured when "
+                "S3_SERVER_SIDE_ENCRYPTION is aws:kms."
+            )
+
+        return {
+            "ServerSideEncryption": "aws:kms",
+            "SSEKMSKeyId": S3_KMS_KEY_ID,
+        }
+
+    raise ValueError(
+        f"Unsupported S3 server-side encryption algorithm: "
+        f"{S3_SERVER_SIDE_ENCRYPTION}"
+    )
+
 
 def key_from_storage_uri(uri_or_key: str) -> str:
     value = (uri_or_key or "").strip()
@@ -47,7 +71,10 @@ def upload_file_to_s3(bucket: str, key: str, local_path: str, region: str | None
         local_path,
         bucket_name,
         object_key,
-        ExtraArgs={"ContentType": content_type, "ServerSideEncryption": S3_SERVER_SIDE_ENCRYPTION},
+        ExtraArgs={
+            "ContentType": content_type,
+            **_s3_encryption_args(),
+        },
     )
     return _storage_uri(bucket_name, object_key)
 
@@ -69,7 +96,7 @@ def presign_s3_put_url(
             "Bucket": bucket_name,
             "Key": object_key,
             "ContentType": content_type or "application/octet-stream",
-            "ServerSideEncryption": S3_SERVER_SIDE_ENCRYPTION,
+            **_s3_encryption_args(),
         },
         ExpiresIn=expires,
         HttpMethod="PUT",
@@ -84,7 +111,7 @@ def copy_s3_object(bucket: str, source_key: str, destination_key: str, region: s
         Bucket=bucket_name,
         Key=destination,
         CopySource={"Bucket": bucket_name, "Key": _object_key(source_key)},
-        ServerSideEncryption=S3_SERVER_SIDE_ENCRYPTION,
+        **_s3_encryption_args(),
     )
     return _storage_uri(bucket_name, destination)
 
@@ -147,7 +174,7 @@ def upload_bytes(
         Key=object_key,
         Body=data,
         ContentType=content_type,
-        ServerSideEncryption=S3_SERVER_SIDE_ENCRYPTION,
+        **_s3_encryption_args(),
     )
     return _storage_uri(bucket_name, object_key)
 

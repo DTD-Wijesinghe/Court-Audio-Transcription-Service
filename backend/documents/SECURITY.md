@@ -21,6 +21,7 @@ RATE_LIMIT_ADMIN_REQUESTS=60
 MAX_UPLOAD_BYTES=2147483648
 MAX_UPLOAD_FILES=16
 S3_SERVER_SIDE_ENCRYPTION=AES256
+S3_KMS_KEY_ID=
 ```
 
 `API_CORS_ORIGINS` and `ALLOWED_HOSTS` must contain the real consuming application and API host in production. Do not use `*` in production.
@@ -62,9 +63,17 @@ compatibility read completely.
 
 ## Storage controls
 
+- S3 supports AES256 and AWS KMS server-side encryption.
+- Use AES256 by default. Enable aws:kms only after the KMS key,
+  IAM permissions, and deployment configuration have been verified.
+- Set S3_KMS_KEY_ID to the approved KMS key ID when using aws:kms.
+- Never store AWS credentials or KMS secrets in Git.
+- Presigned upload clients must send any encryption headers included
+  in the signed request.
+
 - Keep S3 and GCS buckets private; do not grant anonymous read or write access.
 - Use IAM roles with the smallest required permissions.
-- S3 uploads use server-side encryption (`AES256` by default).
+- S3 uploads support server-side encryption using AES256 by default or AWS KMS when explicitly configured.
 - The API validates storage keys against the authenticated court prefix before reading files.
 - Do not return direct public bucket URLs to clients. Files are served through authenticated API endpoints.
 - Store Google service-account credentials outside the repository and mount them read-only in production.
@@ -83,8 +92,10 @@ compatibility read completely.
 
 If a credential is ever committed or exposed:
 
-1. Revoke the affected Google service-account key or AWS access key immediately.
-2. Remove the credential from the working tree and Git history if it was committed.
-3. Create a replacement credential with least-privilege permissions.
-4. Update the deployment secret outside Git.
-5. Review GitHub secret-scanning alerts and provider audit logs.
+1. Identify the exposed credential and assess its usage.
+2. Create and configure a replacement credential or least-privilege IAM role.
+3. Test the replacement against the required storage operations.
+4. Update deployment configuration to use the replacement.
+5. Verify the application works without the old credential.
+6. Revoke the old credential.
+7. Review provider audit logs and GitHub secret-scanning alerts.
