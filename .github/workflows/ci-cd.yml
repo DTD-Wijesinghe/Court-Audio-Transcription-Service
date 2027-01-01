@@ -184,6 +184,11 @@ jobs:
           mkdir -p backend/credentials backend/transcripts backend/uploads backend/.runtime-temp
           $SUDO chown -R 10001:10001 backend/transcripts backend/uploads backend/.runtime-temp
 
+          # Keep old release images from consuming the small production disk
+          # before the candidate image is built. The running image is protected
+          # by Docker and is not removed by this prune.
+          $SUDO docker image prune -a -f
+
           image_tag="$BACKEND_IMAGE_NAME:$GITHUB_SHA"
           candidate_name="${BACKEND_CONTAINER_NAME}-candidate"
           candidate_port=18000
