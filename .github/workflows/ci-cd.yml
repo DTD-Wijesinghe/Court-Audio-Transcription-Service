@@ -227,6 +227,8 @@ jobs:
           VITE_API_URL=/api npm run build
           $SUDO mkdir -p "$FRONTEND_WEB_ROOT"
           $SUDO rsync -a --delete dist/ "$FRONTEND_WEB_ROOT/"
+          test -f "$release_dir/deploy/nginx/court-transcription.conf"
+          $SUDO install -m 0644 "$release_dir/deploy/nginx/court-transcription.conf" /etc/nginx/sites-available/court-transcription
           $SUDO chown -R www-data:www-data "$FRONTEND_WEB_ROOT"
           $SUDO nginx -t
           $SUDO systemctl reload nginx
