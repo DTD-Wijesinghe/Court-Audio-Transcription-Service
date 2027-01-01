@@ -1058,6 +1058,38 @@
   color: #D1D5DB;
   flex-shrink: 0;
 }
+
+.download-action.stage-loading {
+  opacity: 1;
+  cursor: wait;
+  border-color: #BFDBFE;
+  background: #EFF6FF;
+}
+
+.download-action.stage-loading .download-action-label {
+  color: #1D4ED8;
+}
+
+.download-stage-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid #BFDBFE;
+  border-top-color: #2563EB;
+  border-radius: 50%;
+  display: inline-block;
+  animation: download-stage-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.download-stage-spinner-small {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+}
+
+@keyframes download-stage-spin {
+  to { transform: rotate(360deg); }
+}
  
 /* ── COURT FILE DETAILS GRID ── */
  

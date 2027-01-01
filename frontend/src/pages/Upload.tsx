@@ -284,6 +284,40 @@ function mergeTranscriptSummaries(current: TranscriptItem[], incoming: Transcrip
   })
 }
 
+function formatStructuredCourtText(text: string) {
+  if (!text) return ''
+
+  return text
+    .split(/\r?\n/)
+    .map(line => {
+      const value = line.trim()
+      if (!value) return ''
+      if (/^Question:\s*/i.test(value)) return value.replace(/^Question:\s*/i, 'Question: ')
+      if (/^Answer:\s*/i.test(value)) return value.replace(/^Answer:\s*/i, 'Answer: ')
+      if (/^Submissions:\s*/i.test(value)) return value.replace(/^Submissions:\s*/i, 'Submissions: ')
+      // Keep older generated files readable after deployment as well.
+      if (/^Q\s+/i.test(value)) return value.replace(/^Q\s+/i, 'Question: ')
+      if (/^A\s+/i.test(value)) return value.replace(/^A\s+/i, 'Answer: ')
+      if (/^Submissions\s+/i.test(value)) return value.replace(/^Submissions\s+/i, 'Submissions: ')
+      return value
+    })
+    .join('\n\n')
+    .trim()
+}
+
+function LoadingDownloadAction({ label, sub }: { label: string; sub: string }) {
+  return (
+    <button type="button" className="download-action unavailable stage-loading" disabled>
+      <span className="download-action-icon"><span className="download-stage-spinner" /></span>
+      <span className="download-action-info">
+        <span className="download-action-label">{label}</span>
+        <span className="download-action-sub">{sub}</span>
+      </span>
+      <span className="download-stage-spinner download-stage-spinner-small" />
+    </button>
+  )
+}
+
 function getWij9Char(e: KeyboardEvent<HTMLTextAreaElement>) {
   const altGraph = e.getModifierState('AltGraph') || (e.altKey && e.ctrlKey)
   if (e.metaKey || (e.ctrlKey && !altGraph)) return null
@@ -472,6 +506,16 @@ export default function Upload() {
       { label: 'Uploaded by', value: selectedTranscript.uploadedBy },
     ].filter(row => row.value)
   }, [selectedTranscript, user?.court])
+
+  const transcriptionStageLoading = Boolean(
+    uploading || (activeUploadJob?.transcript?.id && activeUploadJob.transcript.id === selectedTranscript?.id),
+  )
+  const postProcessForSelectedTranscript = Boolean(
+    postProcessItemId && selectedTranscript?.id === postProcessItemId &&
+    ((postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status)) || postProcessBackground),
+  )
+  const proceedingStageLoading = postProcessForSelectedTranscript && Boolean(includeSummary || postProcessJob?.includeSummary)
+  const translationStageLoading = postProcessForSelectedTranscript && Boolean(translationLanguages.length || postProcessJob?.translations?.length)
 
   const transcriptDisplayText = selectedTranscript?.finalizedTranscriptText || selectedTranscript?.editedTranscriptText || selectedTranscript?.transcriptText || ''
   const transcriptLines = useMemo(() => parseTranscriptLines(transcriptDisplayText), [transcriptDisplayText])
@@ -929,6 +973,31 @@ export default function Upload() {
     }
   }, [postProcessJob?.id])
 
+  // Keep the selected file's text synchronized while proceeding and translation
+  // outputs are being written. This removes the need for a browser refresh.
+  useEffect(() => {
+    if (!selectedTranscript || !postProcessJob || TERMINAL_JOB_STATUSES.has(postProcessJob.status)) return
+
+    let cancelled = false
+    async function refreshSelectedDetail() {
+      try {
+        const detail = await getTranscript(selectedTranscript!.id)
+        if (!cancelled) {
+          setTranscripts(items => items.map(item => item.id === detail.id ? detail : item))
+        }
+      } catch {
+        // The output may be between S3 writes; the next poll retries it.
+      }
+    }
+
+    void refreshSelectedDetail()
+    const timer = setInterval(refreshSelectedDetail, 2000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [selectedTranscript?.id, postProcessJob?.id, postProcessJob?.status])
+
   function showToast(msg: string, type: 'success' | 'error' = 'success') {
     setToast({ msg, type })
     setTimeout(() => setToast(null), 3000)
@@ -1208,21 +1277,13 @@ export default function Upload() {
     setPostProcessing(true)
     setPostProcessProgress(8)
     setPostProcessJob(null)
+    setPostProcessBackground(false)
     try {
       const job = await generateVerifiedOutputs(selectedTranscript.id, translationLanguages, includeSummary)
       setPostProcessJob(job)
       setPostProcessProgress(progressForStatus(job.status))
       setPostProcessItemId(selectedTranscript.id) 
       showToast('Verified output generation started')
-
-      setTimeout(() => {
-        setPostProcessProgress(100)
-        setTimeout(() => {
-          setPostProcessing(false)
-          setPostProcessBackground(true)
-          setPostProcessProgress(0)
-        }, 400)
-      }, 800)
 
     } catch (err) {
       setPostProcessing(false)
@@ -1349,7 +1410,11 @@ export default function Upload() {
                   </svg>
                 </div>
                 <h2 className="success-title">Audio Uploaded successfully</h2>
-                <p className="success-sub">Transcript will appear in Court Files once processing is complete.</p>
+                <p className="success-sub">
+                  {activeUploadJob
+                    ? `Transcription started - ${activeUploadJob.message || 'the transcript is processing in the background.'}`
+                    : 'Transcript will appear in Court Files once processing is complete.'}
+                </p>
 
                 <div className="success-details">
                   <div className="success-row">
@@ -1586,14 +1651,13 @@ export default function Upload() {
                   </div>
                 )}
 
-                {(uploadJob?.status === 'submitted' || uploadJob?.status === 'processing') && !uploading? (
+                {activeUploadJob && !uploading ? (
                   <div className="processing-notice">
                     <div className="processing-notice-icon"></div>
                     <div>
-                      <div className="processing-notice-title">Transcribing this file</div>
+                      <div className="processing-notice-title">Transcription started</div>
                       <div className="processing-notice-sub">
-                        You can upload another file or close this page - 
-                        the transcript will appear in Court files when ready.
+                        {activeUploadJob.message || 'The transcript will appear in Court files automatically when ready.'}
                       </div>
                     </div>
                     <button type="button" className="btn-outline-small" onClick={resetUpload}>
@@ -1696,30 +1760,30 @@ export default function Upload() {
                           <div className="download-actions">
                             <button
                               type="button"
-                              className="download-action available"
+                              className={`download-action ${transcriptionStageLoading ? 'unavailable stage-loading' : 'available'}`}
                               onClick={() => void handleDownload('original')}
-                              disabled={downloadingVersion !== null}
+                              disabled={downloadingVersion !== null || transcriptionStageLoading}
                             >
                               <span className="download-action-icon">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2">
+                                {transcriptionStageLoading ? <span className="download-stage-spinner" /> : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2">
                                   <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
                                   <polyline points="14 2 14 8 20 8"/>
                                   <line x1="12" y1="18" x2="12" y2="12"/>
                                   <line x1="9" y1="15" x2="12" y2="18"/>
                                   <line x1="15" y1="15" x2="12" y2="18"/>
-                                </svg>
+                                </svg>}
                               </span>
                               <span className="download-action-info">
                                 <span className="download-action-label">
-                                  {downloadingVersion === 'original' ? 'Preparing...' : 'Original Word'}
+                                  {transcriptionStageLoading ? 'Transcribing...' : downloadingVersion === 'original' ? 'Preparing...' : 'Original Word'}
                                 </span>
-                                <span className="download-action-sub">Structured transcript document</span>
+                                <span className="download-action-sub">{transcriptionStageLoading ? 'Waiting for transcript' : 'Structured transcript document'}</span>
                               </span>
-                              <svg className="download-action-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              {transcriptionStageLoading ? <span className="download-stage-spinner download-stage-spinner-small" /> : <svg className="download-action-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                                 <polyline points="7 10 12 15 17 10"/>
                                 <line x1="12" y1="15" x2="12" y2="3"/>
-                              </svg>
+                              </svg>}
                             </button>
 
                             {selectedTranscript.hasEditedTranscript ? (
@@ -1821,7 +1885,9 @@ export default function Upload() {
 
                           {/*---Right column: generated downloads---*/}
                           <div className="download-actions">
-                            {selectedTranscript.hasSummary ? (
+                            {proceedingStageLoading ? (
+                              <LoadingDownloadAction label="Generating proceeding..." sub="Preparing Question and Answer record" />
+                            ) : selectedTranscript.hasSummary ? (
                               <button
                                 type="button"
                                 className="download-action available"
@@ -1863,7 +1929,9 @@ export default function Upload() {
                               </button>
                             )}
 
-                            {selectedTranscript.translations.length > 0 ? (
+                            {translationStageLoading ? (
+                              <LoadingDownloadAction label="Generating translations..." sub="Waiting for translated transcript" />
+                            ) : selectedTranscript.translations.length > 0 ? (
                               <button
                                 type="button"
                                 className="download-action available"
@@ -2128,7 +2196,7 @@ export default function Upload() {
                           <pre className="transcript-pre">
                             {transcriptDetailLoading && !selectedTranscript.contentLoaded 
                               ? 'Loading proceeding...' 
-                              : selectedTranscript.summaryText}
+                              : formatStructuredCourtText(selectedTranscript.summaryText)}
                           </pre>
                         )}
                       </div>
@@ -2139,7 +2207,7 @@ export default function Upload() {
                         {selectedTranscript.translations.map(item => (
                           <div className="translation-block" key={item.filename}>
                             <div className="translation-title">{item.language}</div>
-                            <pre className="transcript-pre">{item.content || (transcriptDetailLoading && !selectedTranscript.contentLoaded ? 'Loading translation...' : '')}</pre>
+                            <pre className="transcript-pre">{item.content ? formatStructuredCourtText(item.content) : (transcriptDetailLoading && !selectedTranscript.contentLoaded ? 'Loading translation...' : '')}</pre>
                           </div>
                         ))}
                       </div>
