@@ -790,6 +790,46 @@ export default function Upload() {
     }
   }, [activeUploadJob?.id])
 
+  // A completed job notification can arrive just before the transcript file
+  // is readable from storage. Keep fetching the detail briefly so the
+  // transcript text appears automatically instead of requiring a refresh.
+  useEffect(() => {
+    const transcriptId = activeUploadJob?.transcript?.id
+    if (activeUploadJob?.status !== 'completed' || !transcriptId) return
+    const readyTranscriptId = transcriptId
+    if (selectedTranscript?.id === transcriptId && selectedTranscript.transcriptText?.trim()) return
+
+    let cancelled = false
+    let attempts = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    async function loadReadyTranscript() {
+      try {
+        const detail = await getTranscript(readyTranscriptId)
+        if (cancelled) return
+
+        setTranscripts(items => {
+          const exists = items.some(item => item.id === detail.id)
+          return exists ? items.map(item => item.id === detail.id ? detail : item) : [detail, ...items]
+        })
+        setSelectedTranscriptId(detail.id)
+
+        if (detail.transcriptText?.trim()) return
+      } catch {
+        // Storage may still be finalising; retry below.
+      }
+
+      attempts += 1
+      if (!cancelled && attempts < 20) timer = setTimeout(loadReadyTranscript, 1500)
+    }
+
+    void loadReadyTranscript()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [activeUploadJob?.status, activeUploadJob?.transcript?.id, selectedTranscript?.id, selectedTranscript?.transcriptText])
+
   // Effect 1 — full reset only when transcript ID changes (switching files)
   useEffect(() => {
     setIsEditing(false)
@@ -809,7 +849,13 @@ export default function Upload() {
       selectedTranscript.editedTranscriptText ||
       selectedTranscript.transcriptText
     )
-  }, [selectedTranscript?.id, selectedTranscript?.contentLoaded])
+  }, [
+    selectedTranscript?.id,
+    selectedTranscript?.contentLoaded,
+    selectedTranscript?.transcriptText,
+    selectedTranscript?.editedTranscriptText,
+    selectedTranscript?.finalizedTranscriptText,
+  ])
 
   useEffect(() => {
     if (activeTranscriptLineIndex < 0) return
@@ -2074,7 +2120,7 @@ export default function Upload() {
                             <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
                             <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
                           </svg>
-                          Edit transcript
+                          Verify transcript
                         </button>
                       )}
                     </div>
