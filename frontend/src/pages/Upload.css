@@ -1338,6 +1338,28 @@
   box-shadow: none !important;
   transform: none !important;
 }
+
+.transcript-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.transcript-refresh-button {
+  border: 1px solid #93C5FD;
+  border-radius: 7px;
+  background: #EFF6FF;
+  color: #185FA5;
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.transcript-refresh-button:hover:not(:disabled) { background: #DBEAFE; }
+.transcript-refresh-button:disabled { opacity: 0.6; cursor: wait; }
  
 /* ── TRANSCRIPT BODY ── */
  

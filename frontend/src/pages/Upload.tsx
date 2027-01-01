@@ -248,7 +248,7 @@ function boundedJobProgress(status: UploadJob['status'], current: number) {
 function uploadPollDelay(status: UploadJob['status']) {
   if (FAST_UPLOAD_STATUSES.has(status)) return 1500
   if (status === 'submitted' || status === 'processing' || status === 'transcribing') return 3000
-  return 2000
+  return 1500
 }
 
 function jobErrorMessage(job: UploadJob, fallback: string) {
@@ -509,8 +509,12 @@ export default function Upload() {
     ].filter(row => row.value)
   }, [selectedTranscript, user?.court])
 
+  const transcriptDisplayText = selectedTranscript?.finalizedTranscriptText || selectedTranscript?.editedTranscriptText || selectedTranscript?.transcriptText || ''
+  const hasTranscriptText = Boolean(transcriptDisplayText.trim())
   const transcriptionStageLoading = Boolean(
-    uploading || (activeUploadJob?.transcript?.id && activeUploadJob.transcript.id === selectedTranscript?.id),
+    uploading ||
+    (activeUploadJob?.transcript?.id && activeUploadJob.transcript.id === selectedTranscript?.id) ||
+    (selectedTranscript && (!selectedTranscript.contentLoaded || !hasTranscriptText)),
   )
   // Verification is a required stage after transcription. Keep its action
   // visibly in progress until the reviewer approves the transcript.
@@ -531,7 +535,6 @@ export default function Upload() {
     translationLanguages.length || postProcessJob?.translations?.length || selectedTranscript?.postProcessTranslationLanguages?.length,
   )
 
-  const transcriptDisplayText = selectedTranscript?.finalizedTranscriptText || selectedTranscript?.editedTranscriptText || selectedTranscript?.transcriptText || ''
   const transcriptLines = useMemo(() => parseTranscriptLines(transcriptDisplayText), [transcriptDisplayText])
   const hasTimedTranscript = useMemo(
     () => transcriptLines.some(line => line.start !== null && line.end !== null),
@@ -799,8 +802,8 @@ export default function Upload() {
   // is readable from storage. Keep fetching the detail briefly so the
   // transcript text appears automatically instead of requiring a refresh.
   useEffect(() => {
-    const transcriptId = activeUploadJob?.transcript?.id
-    if (activeUploadJob?.status !== 'completed' || !transcriptId) return
+    const transcriptId = uploadJob?.transcript?.id
+    if (uploadJob?.status !== 'completed' || !transcriptId) return
     const readyTranscriptId = transcriptId
     if (selectedTranscript?.id === transcriptId && selectedTranscript.transcriptText?.trim()) return
 
@@ -833,7 +836,7 @@ export default function Upload() {
       cancelled = true
       if (timer) clearTimeout(timer)
     }
-  }, [activeUploadJob?.status, activeUploadJob?.transcript?.id, selectedTranscript?.id, selectedTranscript?.transcriptText])
+  }, [uploadJob?.status, uploadJob?.transcript?.id, selectedTranscript?.id, selectedTranscript?.transcriptText])
 
   // Effect 1 — full reset only when transcript ID changes (switching files)
   useEffect(() => {
@@ -1222,8 +1225,26 @@ export default function Upload() {
 
   function startEditing() {
     if (!selectedTranscript) return
+    if (!transcriptDisplayText.trim()) {
+      showToast('Transcript is not ready yet', 'error')
+      return
+    }
     setEditedText(selectedTranscript.finalizedTranscriptText || selectedTranscript.editedTranscriptText || selectedTranscript.transcriptText)
     setIsEditing(true)
+  }
+
+  async function refreshSelectedTranscript() {
+    if (!selectedTranscript) return
+    setTranscriptDetailLoading(true)
+    try {
+      const detail = await getTranscript(selectedTranscript.id)
+      setTranscripts(items => items.map(item => item.id === detail.id ? detail : item))
+      showToast(detail.transcriptText?.trim() ? 'Transcript refreshed' : 'Transcript is still being prepared')
+    } catch (err) {
+      showToast(displayError(err, 'Could not refresh transcript'), 'error')
+    } finally {
+      setTranscriptDetailLoading(false)
+    }
   }
 
   function replaceEditorSelection(target: HTMLTextAreaElement, start: number, end: number, value: string) {
@@ -2163,13 +2184,20 @@ export default function Upload() {
                         </button>
                       </div>
                       {!isEditing && (
-                        <button type="button" className="transcript-edit-button" onClick={startEditing}>
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.5">
-                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-                          </svg>
-                          Verify transcript
-                        </button>
+                        <div className="transcript-head-actions">
+                          {!hasTranscriptText && (
+                            <button type="button" className="transcript-refresh-button" onClick={() => void refreshSelectedTranscript()} disabled={transcriptDetailLoading}>
+                              {transcriptDetailLoading ? 'Refreshing...' : 'Refresh'}
+                            </button>
+                          )}
+                          <button type="button" className="transcript-edit-button" onClick={startEditing} disabled={!hasTranscriptText}>
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.5">
+                              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                            </svg>
+                            Verify transcript
+                          </button>
+                        </div>
                       )}
                     </div>
 
