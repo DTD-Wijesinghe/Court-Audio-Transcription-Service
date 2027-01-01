@@ -834,6 +834,36 @@
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
   font-family: inherit;
 }
+
+.file-row-topline {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.file-delete-button {
+  flex: 0 0 auto;
+  border: 1px solid #FECACA;
+  border-radius: 5px;
+  background: #FFF1F2;
+  color: #B42318;
+  padding: 3px 7px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.file-delete-button:hover:not(:disabled) {
+  border-color: #F87171;
+  background: #FEE2E2;
+}
+
+.file-delete-button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
  
 .file-row:hover {
   border-color: #B5D4F4;
@@ -2147,6 +2177,7 @@
   border-color: #3b82f6;
 }
 [data-theme="dark"] .file-row.active { border-color: #3b82f6; }
+[data-theme="dark"] .file-delete-button { border-color: #7f1d1d; background: #450a0a; color: #fecaca; }
 [data-theme="dark"] .file-title { color: #f1f5f9; }
 [data-theme="dark"] .file-meta  { color: #aab4c3; }
 

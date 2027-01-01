@@ -174,6 +174,12 @@ export async function getTranscript(itemId: string): Promise<TranscriptItem> {
   return apiFetch<TranscriptItem>(`/transcripts/${encodeURIComponent(itemId)}`)
 }
 
+export async function deleteTranscript(itemId: string): Promise<void> {
+  await apiFetch<{ deleted: boolean }>(`/transcripts/${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  })
+}
+
 export async function listTranscriptDates(): Promise<TranscriptDates> {
   return apiFetch<TranscriptDates>('/transcript-dates')
 }

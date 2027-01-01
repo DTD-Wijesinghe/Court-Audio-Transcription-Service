@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import base64
+import shutil
 import time
 import json
 import os
@@ -3448,6 +3449,41 @@ def get_transcript(item_id: str, current_user: AuthenticatedUser = Depends(_requ
     return _transcript_item(_resolve_item_dir(item_id, current_user.court_slug))
 
 
+@app.delete("/api/transcripts/{item_id}")
+def delete_transcript(
+    item_id: str,
+    current_user: AuthenticatedUser = Depends(_require_scope("write:transcriptions")),
+) -> dict[str, Any]:
+    """Delete one court transcript and all of its stored audio/output files."""
+    folder = _resolve_item_dir(item_id, current_user.court_slug)
+    prefix = _storage_prefix_for_folder(folder).rstrip("/") + "/"
+
+    if S3_BUCKET:
+        try:
+            for obj in _list_s3_prefix_objects(prefix):
+                key = str(obj.get("Key") or "")
+                if key.startswith(prefix):
+                    delete_s3_object(S3_BUCKET, key, region=AWS_REGION)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not delete transcript files from storage: {exc}") from exc
+
+    try:
+        if folder.exists():
+            shutil.rmtree(folder)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not remove local transcript files: {exc}") from exc
+
+    _log_event(
+        "Info",
+        "Storage",
+        "Transcript deleted",
+        f"Transcript {item_id} deleted by {current_user.display_name or current_user.username or current_user.email}",
+        court=current_user.court,
+        uploaded_by=current_user.display_name or current_user.username or current_user.email,
+    )
+    return {"deleted": True, "id": item_id}
+
+
 @app.put("/api/transcripts/{item_id}/edited")
 def save_edited_transcript(
     item_id: str,
@@ -4046,6 +4082,7 @@ v1_router.add_api_route("/jobs/{job_id}", get_upload_job, methods=["GET"], tags=
 v1_router.add_api_route("/transcript-dates", transcript_dates, methods=["GET"], tags=["Transcripts"], summary="List dates that have transcripts")
 v1_router.add_api_route("/transcripts", list_transcripts, methods=["GET"], tags=["Transcripts"], summary="List transcripts for a given date")
 v1_router.add_api_route("/transcripts/{item_id}", get_transcript, methods=["GET"], tags=["Transcripts"], summary="Get a single transcript with full content")
+v1_router.add_api_route("/transcripts/{item_id}", delete_transcript, methods=["DELETE"], tags=["Transcripts"], summary="Delete a transcript and its stored files")
 v1_router.add_api_route("/transcripts/{item_id}/edited", save_edited_transcript, methods=["PUT"], tags=["Transcripts"], summary="Save an edited transcript")
 v1_router.add_api_route("/transcripts/{item_id}/finalize", finalize_transcript, methods=["POST"], tags=["Transcripts"], summary="Finalize a transcript")
 v1_router.add_api_route("/transcripts/{item_id}/post-process", generate_verified_outputs, methods=["POST"], tags=["Transcripts"], summary="Generate proceeding and/or translations")

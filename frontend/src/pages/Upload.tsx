@@ -10,6 +10,7 @@ import { useAuth } from '../context/AuthContext'
 import Header from '../components/shared/Header'
 import Footer from '../components/shared/Footer'
 import {
+  deleteTranscript,
   downloadTranscript,
   fetchTranscriptAudioUrl,
   finalizeTranscript,
@@ -308,7 +309,7 @@ function formatStructuredCourtText(text: string) {
 function LoadingDownloadAction({ label, sub }: { label: string; sub: string }) {
   return (
     <button type="button" className="download-action unavailable stage-loading" disabled>
-      <span className="download-action-icon"><span className="download-stage-spinner" /></span>
+      <span className="download-action-icon" aria-hidden="true" />
       <span className="download-action-info">
         <span className="download-action-label">{label}</span>
         <span className="download-action-sub">{sub}</span>
@@ -470,6 +471,7 @@ export default function Upload() {
   const [audioLoadRequested, setAudioLoadRequested] = useState(false)
   const [audioCurrentTime, setAudioCurrentTime] = useState(0)
   const [editSaving, setEditSaving] = useState(false)
+  const [deletingTranscriptId, setDeletingTranscriptId] = useState<string | null>(null)
   const [keyboardMode, setKeyboardMode] = useState<KeyboardMode>('english')
   const [uploadComplete, setUploadComplete] = useState(false)
   const pendingSuccessRef = useRef<UploadSuccess | null>(null)
@@ -510,6 +512,9 @@ export default function Upload() {
   const transcriptionStageLoading = Boolean(
     uploading || (activeUploadJob?.transcript?.id && activeUploadJob.transcript.id === selectedTranscript?.id),
   )
+  // Verification is a required stage after transcription. Keep its action
+  // visibly in progress until the reviewer approves the transcript.
+  const finalStageLoading = Boolean(selectedTranscript && !selectedTranscript.finalized)
   const persistedPostProcessLoading = Boolean(
     selectedTranscript?.postProcessJobId &&
     ['queued', 'post_processing', 'saving'].includes(selectedTranscript.postProcessStatus || ''),
@@ -1292,6 +1297,25 @@ export default function Upload() {
       setDownloadingVersion(null)
     }
   }
+
+  async function handleDeleteTranscript(item: TranscriptItem) {
+    const label = item.caseNumber || item.title || item.folderName
+    if (!window.confirm(`Delete ${label} and all of its audio, transcript, proceeding, and translation files? This cannot be undone.`)) return
+
+    setDeletingTranscriptId(item.id)
+    try {
+      await deleteTranscript(item.id)
+      const remaining = transcripts.filter(existing => existing.id !== item.id)
+      setTranscripts(remaining)
+      if (selectedTranscriptId === item.id) setSelectedTranscriptId(remaining[0]?.id || '')
+      showToast('Court file deleted')
+    } catch (err) {
+      showToast(displayError(err, 'Could not delete court file'), 'error')
+    } finally {
+      setDeletingTranscriptId(null)
+    }
+  }
+
   async function handleSaveEditedTranscript() {
     if (!selectedTranscript) return
     setEditSaving(true)
@@ -1784,14 +1808,36 @@ export default function Upload() {
                 {transcripts.length === 0 && !filesLoading ? (
                   <div className="files-empty">No transcripts for this date.</div>
                 ) : (
-                  transcripts.map(item => (
-                    <button
-                      type="button"
+                    transcripts.map(item => (
+                    <div
+                      role="button"
+                      tabIndex={0}
                       key={item.id}
                       className={`file-row ${selectedTranscript?.id === item.id ? 'active' : ''}`}
                       onClick={() => setSelectedTranscriptId(item.id)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setSelectedTranscriptId(item.id)
+                        }
+                      }}
                     >
-                      <span className="file-title">{item.title || item.folderName}</span>
+                      <span className="file-row-topline">
+                        <span className="file-title">{item.title || item.folderName}</span>
+                        <button
+                          type="button"
+                          className="file-delete-button"
+                          title="Delete court file"
+                          aria-label={`Delete ${item.title || item.folderName}`}
+                          disabled={deletingTranscriptId === item.id}
+                          onClick={event => {
+                            event.stopPropagation()
+                            void handleDeleteTranscript(item)
+                          }}
+                        >
+                          {deletingTranscriptId === item.id ? '…' : 'Delete'}
+                        </button>
+                      </span>
                       <span className="file-meta">{[item.date, item.audioFileName || fileBaseName(item.sourceFile) || item.folderName].filter(Boolean).join(' - ')}</span>
                       <span className="file-flags">
                         {item.audioAvailable && <span className="flag-audio">Transcript</span>}
@@ -1799,7 +1845,7 @@ export default function Upload() {
                         {item.hasSummary && <span className="flag-summary">Proceeding</span>}
                         {item.translations.length > 0 && <span className="flag-summary">{item.translations.length} translation(s)</span>}
                       </span>
-                    </button>
+                    </div>
                   ))
                 )}
               </aside>
@@ -1835,13 +1881,13 @@ export default function Upload() {
                               disabled={downloadingVersion !== null || transcriptionStageLoading}
                             >
                               <span className="download-action-icon">
-                                {transcriptionStageLoading ? <span className="download-stage-spinner" /> : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2">
                                   <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
                                   <polyline points="14 2 14 8 20 8"/>
                                   <line x1="12" y1="18" x2="12" y2="12"/>
                                   <line x1="9" y1="15" x2="12" y2="18"/>
                                   <line x1="15" y1="15" x2="12" y2="18"/>
-                                </svg>}
+                                </svg>
                               </span>
                               <span className="download-action-info">
                                 <span className="download-action-label">
@@ -1903,7 +1949,9 @@ export default function Upload() {
                               </button>
                             )}
 
-                            {selectedTranscript.finalized ? (
+                            {finalStageLoading ? (
+                              <LoadingDownloadAction label="Waiting for verification..." sub="Review and verify the transcript" />
+                            ) : selectedTranscript.finalized ? (
                               <button
                                 type="button"
                                 className="download-action available"
