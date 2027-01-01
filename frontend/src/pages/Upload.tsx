@@ -306,10 +306,14 @@ function formatStructuredCourtText(text: string) {
     .trim()
 }
 
-function LoadingDownloadAction({ label, sub }: { label: string; sub: string }) {
+function LoadingDownloadAction({ label, sub, icon }: { label: string; sub: string; icon: 'final' | 'proceeding' | 'translation' }) {
   return (
     <button type="button" className="download-action unavailable stage-loading" disabled>
-      <span className="download-action-icon" aria-hidden="true" />
+      <span className="download-action-icon" aria-hidden="true">
+        {icon === 'final' && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>}
+        {icon === 'proceeding' && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>}
+        {icon === 'translation' && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1E40AF" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>}
+      </span>
       <span className="download-action-info">
         <span className="download-action-label">{label}</span>
         <span className="download-action-sub">{sub}</span>
@@ -965,6 +969,17 @@ export default function Upload() {
 
     return () => clearInterval(timer)
   }, [uploading, progress])
+
+  // Keep the post-processing indicator moving between backend milestones.
+  // It never reaches 100% until the server reports completed, so the UI does
+  // not falsely claim that proceeding or translation is ready.
+  useEffect(() => {
+    if (!postProcessing) return
+    const timer = setInterval(() => {
+      setPostProcessProgress(current => Math.min(94, current + 0.25))
+    }, 350)
+    return () => clearInterval(timer)
+  }, [postProcessing])
 
   useEffect(() => {
     if (!postProcessJob || postProcessJob.status === 'completed' || postProcessJob.status === 'failed') return
@@ -1971,7 +1986,7 @@ export default function Upload() {
                             )}
 
                             {finalStageLoading ? (
-                              <LoadingDownloadAction label="Waiting for verification..." sub="Review and verify the transcript" />
+                              <LoadingDownloadAction icon="final" label="Waiting for verification..." sub="Review and verify the transcript" />
                             ) : selectedTranscript.finalized ? (
                               <button
                                 type="button"
@@ -2025,7 +2040,7 @@ export default function Upload() {
                           {/*---Right column: generated downloads---*/}
                           <div className="download-actions">
                             {proceedingStageLoading ? (
-                              <LoadingDownloadAction label="Generating proceeding..." sub="Preparing Question and Answer record" />
+                              <LoadingDownloadAction icon="proceeding" label="Generating proceeding..." sub="Preparing Question and Answer record" />
                             ) : selectedTranscript.hasSummary ? (
                               <button
                                 type="button"
@@ -2069,7 +2084,7 @@ export default function Upload() {
                             )}
 
                             {translationStageLoading ? (
-                              <LoadingDownloadAction label="Generating translations..." sub="Waiting for translated transcript" />
+                              <LoadingDownloadAction icon="translation" label="Generating translations..." sub="Waiting for translated transcript" />
                             ) : selectedTranscript.translations.length > 0 ? (
                               <button
                                 type="button"

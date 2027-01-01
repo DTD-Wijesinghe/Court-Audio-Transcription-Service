@@ -50,7 +50,11 @@ export function displayError(error: unknown, fallback = 'An unexpected error occ
   if (error instanceof TypeError && /fetch|network|load failed/i.test(error.message)) {
     return 'Data connection lost. Check your internet connection and try again. (Error code: NET-0001)'
   }
-  if (error instanceof Error && error.message) return error.message
+  if (error instanceof Error && error.message) {
+    return /\(Error code:/i.test(error.message)
+      ? error.message
+      : `${error.message} (Error code: SYS-0001)`
+  }
   return fallback
 }
 
