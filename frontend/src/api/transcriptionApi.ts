@@ -52,6 +52,11 @@ export interface TranscriptItem {
   srtText: string
   audioAvailable: boolean
   storagePath?: string
+  postProcessStatus?: string
+  postProcessJobId?: string
+  postProcessMessage?: string
+  postProcessTranslationLanguages?: string[]
+  postProcessIncludeSummary?: boolean
 }
 
 export interface UploadJob {

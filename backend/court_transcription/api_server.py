@@ -1781,6 +1781,11 @@ def _transcript_item(folder: Path, *, include_content: bool = True) -> dict[str,
         "s3Files": metadata.get("s3Files", []),
         "audioFiles": all_audio_files, 
         "storagePath": metadata.get("storagePath", f"{_storage_prefix(court_slug, date_value, case_folder)}/"),
+        "postProcessStatus": metadata.get("postProcessStatus", ""),
+        "postProcessJobId": metadata.get("postProcessJobId", ""),
+        "postProcessMessage": metadata.get("postProcessMessage", ""),
+        "postProcessTranslationLanguages": metadata.get("postProcessTranslationLanguages", []),
+        "postProcessIncludeSummary": bool(metadata.get("postProcessIncludeSummary", False)),
     }
 
 def _write_metadata(
@@ -2511,6 +2516,7 @@ def _process_post_processing_job(
     include_summary: bool,
 ) -> None:
     workspace: Path | None = None
+    folder: Path | None = None
     try:
         workspace = create_job_workspace(f"{job_id}-post")
         if not translate_langs and not include_summary:
@@ -2539,6 +2545,19 @@ def _process_post_processing_job(
         translation_usage_by_lang: dict[str, dict] = {lang: dict(zero_usage) for lang in translate_langs}
         results: dict[str, str] = {}
 
+        def _set_post_process_stage(status: str, message: str) -> None:
+            _set_job(job_id, status=status, message=message)
+            try:
+                _update_metadata(
+                    folder,
+                    postProcessStatus=status,
+                    postProcessJobId=job_id,
+                    postProcessMessage=message,
+                    postProcessUpdatedAt=_now_colombo().isoformat(timespec="seconds"),
+                )
+            except Exception:
+                pass
+
         # Step 1: Generate proceeding from transcript
         proceeding_text = ""
         if include_summary:
@@ -2559,10 +2578,9 @@ def _process_post_processing_job(
                     uploaded_by=metadata.get("uploadedBy", ""),
                 )
             
-            _set_job(
-                job_id,
-                status="post_processing",
-                message=f"Generating proceeding from verified transcript{chunk_label}",
+            _set_post_process_stage(
+                "post_processing",
+                f"Generating proceeding from verified transcript{chunk_label}",
             )
 
             summary_prefix = f"gs://{OUTPUT_BUCKET}/batch_outputs/{timestamp}_{job_id}_summary/"
@@ -2692,10 +2710,9 @@ def _process_post_processing_job(
                         uploaded_by=metadata.get("uploadedBy", ""),
                     )
 
-                _set_job(
-                    job_id,
-                    status="post_processing",
-                    message=f"Generating translations from proceeding{chunk_label}",
+                _set_post_process_stage(
+                    "post_processing",
+                    f"Generating translations from proceeding{chunk_label}",
                 )
 
                 translation_prefix = (
@@ -2809,7 +2826,7 @@ def _process_post_processing_job(
                         uploaded_by=metadata.get("uploadedBy", ""),
                     )
 
-        _set_job(job_id, status="saving", message="Saving proceeding and translations to S3")
+        _set_post_process_stage("saving", "Saving proceeding and translations to S3")
         real_proceeding =_write_generated_text_outputs(folder, source, results, filename_stem, translate_langs, include_summary)
 
         meta_now = _load_metadata(folder)
@@ -2829,6 +2846,12 @@ def _process_post_processing_job(
             proceedingAvailable=real_proceeding,
             postProcessedAt=_now_colombo().isoformat(timespec="seconds"),
             tokenUsage=existing_usage,
+            postProcessStatus="completed",
+            postProcessJobId=job_id,
+            postProcessMessage="Proceeding and translations are ready",
+            postProcessUpdatedAt=_now_colombo().isoformat(timespec="seconds"),
+            postProcessTranslationLanguages=translate_langs,
+            postProcessIncludeSummary=include_summary,
         )
         outputs = []
         if include_summary:
@@ -2860,6 +2883,17 @@ def _process_post_processing_job(
             "code": public_error.code, "message": user_message,
             "category": public_error.category, "retryable": public_error.retryable,
         })
+        if folder is not None:
+            try:
+                _update_metadata(
+                    folder,
+                    postProcessStatus="failed",
+                    postProcessJobId=job_id,
+                    postProcessMessage=user_message,
+                    postProcessUpdatedAt=_now_colombo().isoformat(timespec="seconds"),
+                )
+            except Exception:
+                pass
         _log_event(
             "Error", "API Server",
             "Post-processing failed",
@@ -3505,6 +3539,15 @@ def generate_verified_outputs(
             court=current_user.court,
             courtSlug=current_user.court_slug,
             uploaderUid=current_user.uid,
+        )
+        _update_metadata(
+            folder,
+            postProcessStatus="queued",
+            postProcessJobId=job_id,
+            postProcessMessage="Proceeding and translations queued",
+            postProcessUpdatedAt=_now_colombo().isoformat(timespec="seconds"),
+            postProcessTranslationLanguages=translate_langs,
+            postProcessIncludeSummary=payload.include_summary,
         )
         worker = threading.Thread(
             target=_process_post_processing_job,

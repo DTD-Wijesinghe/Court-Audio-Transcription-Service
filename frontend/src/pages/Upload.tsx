@@ -510,12 +510,21 @@ export default function Upload() {
   const transcriptionStageLoading = Boolean(
     uploading || (activeUploadJob?.transcript?.id && activeUploadJob.transcript.id === selectedTranscript?.id),
   )
-  const postProcessForSelectedTranscript = Boolean(
-    postProcessItemId && selectedTranscript?.id === postProcessItemId &&
-    ((postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status)) || postProcessBackground),
+  const persistedPostProcessLoading = Boolean(
+    selectedTranscript?.postProcessJobId &&
+    ['queued', 'post_processing', 'saving'].includes(selectedTranscript.postProcessStatus || ''),
   )
-  const proceedingStageLoading = postProcessForSelectedTranscript && Boolean(includeSummary || postProcessJob?.includeSummary)
-  const translationStageLoading = postProcessForSelectedTranscript && Boolean(translationLanguages.length || postProcessJob?.translations?.length)
+  const postProcessForSelectedTranscript = Boolean(
+    ((postProcessItemId && selectedTranscript?.id === postProcessItemId &&
+      ((postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status)) || postProcessBackground)) ||
+      persistedPostProcessLoading),
+  )
+  const proceedingStageLoading = postProcessForSelectedTranscript && Boolean(
+    includeSummary || postProcessJob?.includeSummary || selectedTranscript?.postProcessIncludeSummary,
+  )
+  const translationStageLoading = postProcessForSelectedTranscript && Boolean(
+    translationLanguages.length || postProcessJob?.translations?.length || selectedTranscript?.postProcessTranslationLanguages?.length,
+  )
 
   const transcriptDisplayText = selectedTranscript?.finalizedTranscriptText || selectedTranscript?.editedTranscriptText || selectedTranscript?.transcriptText || ''
   const transcriptLines = useMemo(() => parseTranscriptLines(transcriptDisplayText), [transcriptDisplayText])
@@ -997,6 +1006,21 @@ export default function Upload() {
       clearInterval(timer)
     }
   }, [selectedTranscript?.id, postProcessJob?.id, postProcessJob?.status])
+
+  // Reconnect to a post-processing job after a page refresh or file-list reload.
+  // The backend persists this job state in transcript metadata so the cards do
+  // not fall back to a misleading lock while the server is still working.
+  useEffect(() => {
+    if (postProcessJob || !selectedTranscript?.postProcessJobId || !persistedPostProcessLoading) return
+    setPostProcessItemId(selectedTranscript.id)
+    setPostProcessJob({
+      id: selectedTranscript.postProcessJobId,
+      status: (selectedTranscript.postProcessStatus || 'queued') as UploadJob['status'],
+      message: selectedTranscript.postProcessMessage,
+      translations: selectedTranscript.postProcessTranslationLanguages,
+      includeSummary: selectedTranscript.postProcessIncludeSummary,
+    })
+  }, [selectedTranscript?.id, selectedTranscript?.postProcessJobId, selectedTranscript?.postProcessStatus, postProcessJob, persistedPostProcessLoading])
 
   function showToast(msg: string, type: 'success' | 'error' = 'success') {
     setToast({ msg, type })
