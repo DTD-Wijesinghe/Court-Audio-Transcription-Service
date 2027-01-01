@@ -538,6 +538,11 @@ export default function Upload() {
   const translationStageLoading = postProcessForSelectedTranscript && Boolean(
     translationLanguages.length || postProcessJob?.translations?.length || selectedTranscript?.postProcessTranslationLanguages?.length,
   )
+  const postProcessBusy = Boolean(
+    postProcessing ||
+    postProcessBackground ||
+    (postProcessJob && !TERMINAL_JOB_STATUSES.has(postProcessJob.status)),
+  )
 
   const transcriptLines = useMemo(() => parseTranscriptLines(transcriptDisplayText), [transcriptDisplayText])
   const hasTimedTranscript = useMemo(
@@ -1413,7 +1418,10 @@ export default function Upload() {
       setPostProcessJob(job)
       setPostProcessProgress(progressForStatus(job.status))
       setPostProcessItemId(selectedTranscript.id) 
-      showToast('Verified output generation started')
+      const runningInBackground = !TERMINAL_JOB_STATUSES.has(job.status)
+      setPostProcessing(false)
+      setPostProcessBackground(runningInBackground)
+      showToast(runningInBackground ? 'Generation started in background' : 'Verified outputs are ready')
 
     } catch (err) {
       setPostProcessing(false)
@@ -2201,7 +2209,11 @@ export default function Upload() {
                       {!isEditing && (
                         <div className="transcript-head-actions">
                           {!hasTranscriptText && (
-                            <button type="button" className="transcript-refresh-button" onClick={() => void refreshSelectedTranscript()} disabled={transcriptDetailLoading}>
+                            <button type="button" className="transcript-edit-button transcript-refresh-button" onClick={() => void refreshSelectedTranscript()} disabled={transcriptDetailLoading}>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.5">
+                                <path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 5v4h4" />
+                                <path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 19v-4h-4" />
+                              </svg>
                               {transcriptDetailLoading ? 'Refreshing...' : 'Refresh'}
                             </button>
                           )}
@@ -2248,16 +2260,16 @@ export default function Upload() {
                                 <div className="option-row">
                                   {TRANSLATION_CHOICES.map(choice => (
                                     <label key={choice.code} className="option-check">
-                                      <input type="checkbox" checked={translationLanguages.includes(choice.code)} onChange={() => toggleTranslation(choice.code)} disabled={postProcessing} />
+                                      <input type="checkbox" checked={translationLanguages.includes(choice.code)} onChange={() => toggleTranslation(choice.code)} disabled={postProcessBusy} />
                                       <span>{choice.label}</span>
                                     </label>
                                   ))}
                                   <label className="option-check option-check-strong">
-                                    <input type="checkbox" checked={includeSummary} onChange={e => setIncludeSummary(e.target.checked)} disabled={postProcessing} />
+                                    <input type="checkbox" checked={includeSummary} onChange={e => setIncludeSummary(e.target.checked)} disabled={postProcessBusy} />
                                     <span>Proceeding</span>
                                   </label>
-                                  <button type="button" className="btn-primary-small" onClick={handleGenerateVerifiedOutputs} disabled={postProcessing || (translationLanguages.length > 0 && !includeSummary && !selectedTranscript.proceedingAvailable && !selectedTranscript.hasSummary)}>
-                                    {postProcessing ? 'Generating...' : 'Generate'}
+                                  <button type="button" className="btn-primary-small" onClick={handleGenerateVerifiedOutputs} disabled={postProcessBusy || (translationLanguages.length > 0 && !includeSummary && !selectedTranscript.proceedingAvailable && !selectedTranscript.hasSummary)}>
+                                    {postProcessBusy ? 'Generating...' : 'Generate'}
                                   </button>
                                 </div>
                                 {translationLanguages.length > 0 && !includeSummary && !selectedTranscript.proceedingAvailable && !selectedTranscript.hasSummary && (
