@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import Login from './pages/Login'
 import AdminDashboard from './pages/AdminDashboard'
 import Upload from './pages/Upload'
+import MockCms from './pages/MockCms'
 import ProtectedRoute from './routes/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
@@ -25,6 +26,11 @@ export default function App() {
             <Route path="/upload" element={
               <ProtectedRoute role="Staff User">
                 <Upload />
+              </ProtectedRoute>
+            } />
+            <Route path="/mock-cms" element={
+              <ProtectedRoute role="Staff User">
+                <MockCms />
               </ProtectedRoute>
             } />
           </Routes>
